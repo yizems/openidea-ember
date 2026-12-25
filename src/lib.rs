@@ -90,6 +90,39 @@ impl HostProject<'_> {
         let Some(project) = &self.project else { return Vec::new() };
         project.find_files("app/services/**/*", 512).unwrap_or_default()
     }
+
+    /// Follows an addon service re-export (`export { default } from 'my-addon/services/api'`)
+    /// into `node_modules`, where the IDE's project index does not reach.
+    fn follow_reexport(&self, path: &str) -> Option<String> {
+        let text = self.read_file(path)?;
+        let tokens = ember::tokenize(&text);
+        let is_ident = |t: &ember::Token| t.kind != ember::TokenKind::Str;
+        for i in 0..tokens.len() {
+            if !is_ident(&tokens[i]) || tokens[i].text != "export" {
+                continue;
+            }
+            let end = (i + 8).min(tokens.len().saturating_sub(1));
+            for j in (i + 1)..end {
+                if is_ident(&tokens[j]) && tokens[j].text == "from" && tokens[j + 1].kind == ember::TokenKind::Str {
+                    let names = &tokens[i + 1..j];
+                    if !names.iter().any(|t| t.text == "default" || t.text == "*") {
+                        continue;
+                    }
+                    let spec = tokens[j + 1].text.clone();
+                    let current = self.abs(path);
+                    for candidate in ember::resolve_import_candidates(path, &spec, &self.root) {
+                        if candidate == current || candidate == path {
+                            continue;
+                        }
+                        if self.read_file(&candidate).is_some() {
+                            return Some(candidate);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 impl ProjectAccess for HostProject<'_> {
@@ -117,16 +150,23 @@ impl ProjectAccess for HostProject<'_> {
             }
         };
         let target = ember::dashify(name);
+        if name.contains('/') {
+            for candidate in ember::resolve_import_candidates("", name, &self.root) {
+                if self.read_file(&candidate).is_some() {
+                    return Some(candidate);
+                }
+            }
+        }
         paths.iter().find_map(|p| {
             let file_name = p.rsplit('/').next()?;
             let stem = file_name.split('.').next()?;
             let dir = p.rsplit_once('/').map(|(d, _)| d.rsplit('/').next()).flatten();
             let is_service_file = matches!(file_name, "service.js" | "service.ts");
             if (stem == target && !is_service_file) || (is_service_file && dir == Some(target.as_str())) {
-                Some(self.abs(p))
-            } else {
-                None
+                let path = self.abs(p);
+                return Some(self.follow_reexport(&path).unwrap_or(path));
             }
+            None
         })
     }
 }
@@ -298,6 +338,26 @@ export default Component.extend({
         assert_eq!(locs[0].range.start.line, 2);
         let hover = plugin.hover(&doc, at).unwrap();
         assert!(hover.markdown.contains("via service"), "{}", hover.markdown);
+    }
+
+    #[test]
+    fn addon_service_reexport_resolves_into_node_modules() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/app"));
+        host.add_file("app/services/api.js", "export { default } from 'my-addon/services/api';\n");
+        host.add_file(
+            "/app/node_modules/my-addon/addon/services/api.js",
+            "import Service from '@ember/service';\nexport default Service.extend({\n  fetchUser() {}\n});\n",
+        );
+        let chain = "import Component from '@ember/component';\nexport default Component.extend({\n  api: service(),\n  run() { this.api.fetchUser(); }\n});\n";
+        host.open_editor("/app/components/demo.js", "javascript", chain, &[]);
+        let doc = host.provider_document().unwrap();
+        let mut plugin = EmberPlugin::default();
+        let at = text::position(chain, chain.find("this.api.fetchUser()").unwrap() + "this.api.".len() + 2);
+        let locs = plugin.definition(&doc, at);
+        assert_eq!(locs.len(), 1, "addon service member should resolve");
+        assert_eq!(locs[0].path, "/app/node_modules/my-addon/addon/services/api.js");
+        assert_eq!(locs[0].range.start.line, 2);
     }
 
     #[test]

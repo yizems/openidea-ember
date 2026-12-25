@@ -692,8 +692,9 @@ pub struct Resolved {
     pub detail: String,
 }
 
-/// Candidate absolute file paths for a relative or classic app-tree import.
-fn resolve_import_candidates(from_path: &str, import_path: &str, root: &str) -> Vec<String> {
+/// Candidate absolute file paths for a relative, classic app-tree, or `node_modules` import.
+/// The IDE's project index excludes `node_modules`, so addon files are probed directly by path.
+pub fn resolve_import_candidates(from_path: &str, import_path: &str, root: &str) -> Vec<String> {
     let root = root.trim_end_matches('/');
     let mut bases = Vec::new();
     if let Some(rel) = import_path.strip_prefix('.') {
@@ -708,6 +709,19 @@ fn resolve_import_candidates(from_path: &str, import_path: &str, root: &str) -> 
         }
         bases.push(format!("{root}/app/{import_path}"));
         bases.push(format!("{root}/{import_path}"));
+        // Addon packages in node_modules: `my-addon/mixins/foo`, `@scope/addon/mixins/foo`.
+        bases.push(format!("{root}/node_modules/{import_path}"));
+        if parts.len() > 1 {
+            let pkg = if import_path.starts_with('@') && parts.len() > 2 {
+                format!("{}/{}", parts[0], parts[1])
+            } else {
+                parts[0].to_owned()
+            };
+            let rest = import_path.strip_prefix(&pkg).unwrap_or(import_path).trim_start_matches('/');
+            bases.push(format!("{root}/node_modules/{pkg}/addon/{rest}"));
+            bases.push(format!("{root}/node_modules/{pkg}/src/{rest}"));
+            bases.push(format!("{root}/node_modules/{pkg}/app/{rest}"));
+        }
     }
     let mut out = Vec::new();
     for base in bases {
@@ -1117,6 +1131,41 @@ export default Component.extend({
         assert!(names.contains(&"fetchUser"), "{names:?}");
         assert!(names.contains(&"endpoint"), "{names:?}");
         assert!(!names.contains(&"api"), "{names:?}");
+    }
+
+    #[test]
+    fn follows_mixin_imports_in_node_modules() {
+        struct Addons;
+        impl ProjectAccess for Addons {
+            fn read_file(&self, path: &str) -> Option<String> {
+                match path {
+                    "/app/node_modules/my-addon/addon/mixins/shared.js" => {
+                        Some("export default Mixin.create({ addonProp: 7 });".into())
+                    }
+                    "/app/node_modules/@scope/ui/src/mixins/scoped.js" => {
+                        Some("export default Mixin.create({ scopedProp: 9 });".into())
+                    }
+                    _ => None,
+                }
+            }
+            fn find_service(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let src = r#"import Component from '@ember/component';
+import Shared from 'my-addon/mixins/shared';
+import Scoped from '@scope/ui/mixins/scoped';
+export default Component.extend(Shared, Scoped, {
+  run() { this.get('addonProp'); this.scopedProp; }
+});
+"#;
+        let doc = parse_model("/app/components/demo.js", src);
+        let at = caret_in(src, "this.get('addonProp')", "this.get(".len() + 1);
+        let got = resolve_definition(&doc, at, &Addons, "/app").unwrap();
+        assert_eq!(got.location.path, "/app/node_modules/my-addon/addon/mixins/shared.js");
+        let at = caret_in(src, "this.scopedProp", "this.".len() + 1);
+        let got = resolve_definition(&doc, at, &Addons, "/app").unwrap();
+        assert_eq!(got.location.path, "/app/node_modules/@scope/ui/src/mixins/scoped.js");
     }
 
     #[test]
