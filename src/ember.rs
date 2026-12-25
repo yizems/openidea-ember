@@ -292,10 +292,6 @@ fn parse_imports(tokens: &[Token]) -> Vec<Import> {
     out
 }
 
-fn first_string_arg(tokens: &[Token], start: usize, end: usize) -> Option<String> {
-    (start..end).find(|&k| tokens[k].kind == TokenKind::Str).map(|k| tokens[k].text.clone())
-}
-
 /// Parses top-level `key: value` entries of an object literal body `[start, end)`.
 fn parse_members(tokens: &[Token], src: &str, path: &str, origin: &str, start: usize, end: usize) -> Vec<Member> {
     let mut members = Vec::new();
@@ -328,15 +324,24 @@ fn parse_members(tokens: &[Token], src: &str, path: &str, origin: &str, start: u
         let value_end = b;
         let value = &tokens[value_start..value_end];
         let has_function = value.iter().any(|t| t.is("function") || t.is("=>"));
-        let service_call = value
-            .windows(2)
-            .any(|w| w[0].is("service") && w[1].is("("))
+        let service_call = value.len() >= 2
+            && matches!(value[0].text.as_str(), "service" | "inject")
+            && value[1].is("(")
             || value
                 .windows(4)
                 .any(|w| w[0].is("inject") && w[1].is("(") && w[2].is("service") && w[3].is("("));
 
         if service_call || decorator_service {
-            let service_name = first_string_arg(value, 0, value.len()).unwrap_or_else(|| name.clone());
+            let strings: Vec<&str> = value
+                .iter()
+                .filter(|t| t.kind == TokenKind::Str)
+                .map(|t| t.text.as_str())
+                .collect();
+            let service_name = match strings.as_slice() {
+                ["service", other, ..] => (*other).to_owned(),
+                [first, ..] => (*first).to_owned(),
+                [] => name.clone(),
+            };
             members.push(Member {
                 name,
                 range,
@@ -477,6 +482,20 @@ pub struct ThisRef {
     pub key: String,
     pub range: Range,
     pub kind: ThisRefKind,
+    /// Base member for chained expressions such as `this.api.fetchUser()` or
+    /// `this.get('api').fetchUser()`; the key is resolved inside that member.
+    pub receiver: Option<String>,
+}
+
+impl ThisRef {
+    fn new(key: impl Into<String>, range: Range, kind: ThisRefKind) -> Self {
+        Self { key: key.into(), range, kind, receiver: None }
+    }
+
+    fn with_receiver(mut self, receiver: impl Into<String>) -> Self {
+        self.receiver = Some(receiver.into());
+        self
+    }
 }
 
 const GET_METHODS: &[&str] = &["get", "getWithDefault", "cacheFor", "getProperties"];
@@ -512,11 +531,7 @@ pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
             && tokens[name_idx - 4].is("this")
             && (name_idx - 4..=name_idx).contains(&ti)
         {
-            return Some(ThisRef {
-                key: tokens[name_idx].text.clone(),
-                range: tokens[name_idx].at(src),
-                kind: ThisRefKind::Send,
-            });
+            return Some(ThisRef::new(tokens[name_idx].text.clone(), tokens[name_idx].at(src), ThisRefKind::Send));
         }
     }
 
@@ -542,26 +557,91 @@ pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
         };
         let str_idx = method_idx + 2;
         if (method_idx - 2..=str_idx).contains(&ti) {
-            return Some(ThisRef { key: tokens[str_idx].text.clone(), range: tokens[str_idx].at(src), kind });
+            return Some(ThisRef::new(tokens[str_idx].text.clone(), tokens[str_idx].at(src), kind));
+        }
+        // `this.get('api').fetchUser()` — caret on the chained member or after the dot.
+        if GET_METHODS.contains(&method)
+            && str_idx + 3 < tokens.len()
+            && tokens[str_idx + 1].is(")")
+            && tokens[str_idx + 2].is(".")
+            && tokens[str_idx + 3].kind == TokenKind::Ident
+        {
+            let dot_idx = str_idx + 2;
+            let member_idx = str_idx + 3;
+            let base = tokens[str_idx].text.clone();
+            if ti == dot_idx && offset >= tokens[dot_idx].raw_start {
+                let pos = text::position(src, tokens[dot_idx].raw_end);
+                return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member).with_receiver(base));
+            }
+            if ti == member_idx {
+                return Some(
+                    ThisRef::new(tokens[member_idx].text.clone(), tokens[member_idx].at(src), ThisRefKind::Member)
+                        .with_receiver(base),
+                );
+            }
         }
     }
 
-    // `get(this, 'key')` / `set(this, 'key', …)`
+    // `get(this, 'key')` / `set(this, 'key', …)` and `get(this, 'api').fetchUser()`
     for fn_idx in 0..tokens.len().saturating_sub(4) {
-        if tokens[fn_idx].kind == TokenKind::Ident
-            && matches!(tokens[fn_idx].text.as_str(), "get" | "set")
-            && tokens[fn_idx + 1].is("(")
-            && tokens[fn_idx + 2].is("this")
-            && tokens[fn_idx + 3].is(",")
-            && tokens[fn_idx + 4].kind == TokenKind::Str
-            && (fn_idx..=fn_idx + 4).contains(&ti)
+        if tokens[fn_idx].kind != TokenKind::Ident
+            || !matches!(tokens[fn_idx].text.as_str(), "get" | "set")
+            || !tokens[fn_idx + 1].is("(")
+            || !tokens[fn_idx + 2].is("this")
+            || !tokens[fn_idx + 3].is(",")
+            || tokens[fn_idx + 4].kind != TokenKind::Str
         {
+            continue;
+        }
+        let str_idx = fn_idx + 4;
+        if (fn_idx..=str_idx).contains(&ti) {
             let kind = if tokens[fn_idx].is("get") { ThisRefKind::Get } else { ThisRefKind::Set };
-            return Some(ThisRef {
-                key: tokens[fn_idx + 4].text.clone(),
-                range: tokens[fn_idx + 4].at(src),
-                kind,
-            });
+            return Some(ThisRef::new(tokens[str_idx].text.clone(), tokens[str_idx].at(src), kind));
+        }
+        if tokens[fn_idx].is("get")
+            && str_idx + 3 < tokens.len()
+            && tokens[str_idx + 1].is(")")
+            && tokens[str_idx + 2].is(".")
+            && tokens[str_idx + 3].kind == TokenKind::Ident
+        {
+            let dot_idx = str_idx + 2;
+            let member_idx = str_idx + 3;
+            let base = tokens[str_idx].text.clone();
+            if ti == dot_idx && offset >= tokens[dot_idx].raw_start {
+                let pos = text::position(src, tokens[dot_idx].raw_end);
+                return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member).with_receiver(base));
+            }
+            if ti == member_idx {
+                return Some(
+                    ThisRef::new(tokens[member_idx].text.clone(), tokens[member_idx].at(src), ThisRefKind::Member)
+                        .with_receiver(base),
+                );
+            }
+        }
+    }
+
+    // `this.<field>.<member>` — caret on the chained member or right after `this.<field>.`
+    for field_idx in 2..tokens.len().saturating_sub(2) {
+        if tokens[field_idx].kind != TokenKind::Ident
+            || !tokens[field_idx - 1].is(".")
+            || !tokens[field_idx - 2].is("this")
+            || !tokens[field_idx + 1].is(".")
+            || tokens[field_idx + 2].kind != TokenKind::Ident
+        {
+            continue;
+        }
+        let dot_idx = field_idx + 1;
+        let member_idx = field_idx + 2;
+        let base = tokens[field_idx].text.clone();
+        if ti == dot_idx && offset >= tokens[dot_idx].raw_start {
+            let pos = text::position(src, tokens[dot_idx].raw_end);
+            return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member).with_receiver(base));
+        }
+        if ti == member_idx {
+            return Some(
+                ThisRef::new(tokens[member_idx].text.clone(), tokens[member_idx].at(src), ThisRefKind::Member)
+                    .with_receiver(base),
+            );
         }
     }
 
@@ -572,18 +652,14 @@ pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
             && tokens[name_idx - 2].is("this")
             && (name_idx - 2..=name_idx).contains(&ti)
         {
-            return Some(ThisRef {
-                key: tokens[name_idx].text.clone(),
-                range: tokens[name_idx].at(src),
-                kind: ThisRefKind::Member,
-            });
+            return Some(ThisRef::new(tokens[name_idx].text.clone(), tokens[name_idx].at(src), ThisRefKind::Member));
         }
     }
 
     // Completion right after `this.`
     if ti >= 1 && tokens[ti].is(".") && tokens[ti - 1].is("this") && offset >= tokens[ti].raw_start {
         let pos = text::position(src, tokens[ti].raw_end);
-        return Some(ThisRef { key: String::new(), range: Range::new(pos, pos), kind: ThisRefKind::Member });
+        return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member));
     }
 
     None
@@ -699,6 +775,26 @@ fn collect_members(
     out
 }
 
+/// Members of the service referenced by `this.<receiver>` / `this.get('<receiver>')`.
+fn receiver_members(
+    doc: &DocumentModel,
+    body: &ObjectBody,
+    receiver: &str,
+    project: &dyn ProjectAccess,
+    root: &str,
+) -> Option<(String, Vec<Member>)> {
+    let current = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
+    let injection = current.iter().find(|m| m.name == receiver && m.kind == MemberKind::Service)?;
+    let service_name = injection.service_name.as_deref().unwrap_or(receiver);
+    let path = project.find_service(&dashify(service_name))?;
+    let text = project.read_file(&path)?;
+    let service = parse_model(&path, &text);
+    let service_body = service.bodies.first()?;
+    let members = collect_members(&service, service_body, project, root, &mut HashSet::new(), 0);
+    let rel = path.trim_start_matches(root).trim_start_matches('/').to_owned();
+    Some((rel, members))
+}
+
 /// Resolves the Ember symbol at `at` to a definition target.
 pub fn resolve_definition(
     doc: &DocumentModel,
@@ -722,6 +818,23 @@ pub fn resolve_key(
 ) -> Option<Resolved> {
     let offset = text::offset(&doc.text, at)?;
     let body = doc.body_at(offset)?;
+
+    if let Some(base) = &r.receiver {
+        let (rel, members) = receiver_members(doc, body, base, project, root)?;
+        let first = r.key.split('.').next().unwrap_or(&r.key);
+        let member = members.iter().find(|m| m.name == first && m.kind != MemberKind::Action)?;
+        return Some(Resolved {
+            location: Location { path: member.path.clone(), range: member.range },
+            detail: format!(
+                "**{}** · {} in `{}` (via service `{}`)",
+                member.name,
+                member.kind.label(),
+                rel,
+                base
+            ),
+        });
+    }
+
     let members = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
     let first = r.key.split('.').next().unwrap_or(&r.key);
 
@@ -773,7 +886,11 @@ pub fn this_members(
 ) -> Vec<Member> {
     let Some(offset) = text::offset(&doc.text, at) else { return Vec::new() };
     let Some(body) = doc.body_at(offset) else { return Vec::new() };
-    let mut out = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
+    let mut out = if let Some(base) = this_ref_at(doc, at).and_then(|r| r.receiver) {
+        receiver_members(doc, body, &base, project, root).map(|(_, m)| m).unwrap_or_default()
+    } else {
+        collect_members(doc, body, project, root, &mut HashSet::new(), 0)
+    };
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
     out
@@ -927,5 +1044,86 @@ export default Component.extend(SharedMixin, {
         assert_eq!(dashify("myApi"), "my-api");
         assert_eq!(dashify("my-api"), "my-api");
         assert_eq!(dashify("api"), "api");
+    }
+
+    const SERVICE: &str = r#"import Service from '@ember/service';
+export default Service.extend({
+  endpoint: '/api',
+  fetchUser() {},
+  send() {},
+  ping() {},
+  meta: { version: 1 }
+});
+"#;
+
+    const CHAIN: &str = r#"import Component from '@ember/component';
+import { inject as service, inject } from '@ember/service';
+
+export default Component.extend({
+  api: service(),
+  mailer: service('mail'),
+  legacy: inject(),
+  run() {
+    this.api.fetchUser();
+    this.api.endpoint;
+    this.get('api').fetchUser();
+    this.mailer.send();
+    this.legacy.ping();
+    this.get('api').
+  }
+});
+"#;
+
+    struct ChainProject;
+    impl ProjectAccess for ChainProject {
+        fn read_file(&self, path: &str) -> Option<String> {
+            matches!(path, "/app/services/api.js" | "/app/services/mail.js" | "/app/services/legacy.js")
+                .then(|| SERVICE.to_owned())
+        }
+        fn find_service(&self, name: &str) -> Option<String> {
+            (name == "api" || name == "mail" || name == "legacy").then(|| format!("/app/services/{name}.js"))
+        }
+    }
+
+    fn caret_in(src: &str, needle: &str, skip: usize) -> Position {
+        let at = src.find(needle).expect("needle");
+        text::position(src, at + skip)
+    }
+
+    #[test]
+    fn follows_injected_service_member() {
+        let doc = parse_model("/app/components/demo.js", CHAIN);
+        for (expr, skip, expected_file, expected_line) in [
+            ("this.api.fetchUser()", "this.api.".len(), "/app/services/api.js", 3),
+            ("this.api.endpoint", "this.api.".len(), "/app/services/api.js", 2),
+            ("this.get('api').fetchUser()", "this.get('api').".len(), "/app/services/api.js", 3),
+            ("this.mailer.send()", "this.mailer.".len(), "/app/services/mail.js", 4),
+            ("this.legacy.ping()", "this.legacy.".len(), "/app/services/legacy.js", 5),
+        ] {
+            let at = caret_in(CHAIN, expr, skip + 2);
+            let got = resolve_definition(&doc, at, &ChainProject, "").unwrap_or_else(|| panic!("no definition for {expr}"));
+            assert_eq!(got.location.path, expected_file, "{expr}");
+            assert_eq!(got.location.range.start.line, expected_line, "{expr}");
+            assert!(got.detail.contains("via service"), "{expr}: {}", got.detail);
+        }
+    }
+
+    #[test]
+    fn completion_after_service_dot_lists_service_members() {
+        let doc = parse_model("/app/components/demo.js", CHAIN);
+        let at = caret_in(CHAIN, "this.get('api').", "this.get('api').".len());
+        let members = this_members(&doc, at, &ChainProject, "");
+        let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"fetchUser"), "{names:?}");
+        assert!(names.contains(&"endpoint"), "{names:?}");
+        assert!(!names.contains(&"api"), "{names:?}");
+    }
+
+    #[test]
+    fn caret_on_injected_field_still_goes_to_service() {
+        let doc = parse_model("/app/components/demo.js", CHAIN);
+        let at = caret_in(CHAIN, "this.api.fetchUser()", "this.".len() + 1);
+        let got = resolve_definition(&doc, at, &ChainProject, "").unwrap();
+        assert_eq!(got.location.path, "/app/services/api.js");
     }
 }

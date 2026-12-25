@@ -5,7 +5,7 @@
 插件由两部分组成：
 
 1. **声明式贡献（无需写代码即可生效）**：新增 `handlebars`（`.hbs` / `.handlebars`）与 `glimmer`（`.gjs` / `.gts`）语言定义，并在 Ember 项目中给 `javascript`、`typescript`、`javascriptreact`、`typescriptreact`、`handlebars`、`glimmer` 挂载 `@ember-tooling/ember-language-server`（stdio），提供模板导航、服务/模型/路由/转换跳转与 `ember-template-lint` 诊断。
-2. **Ember `this` 静态导航（`definition` / `completion` / `hover` provider）**：解析 `extend()` / `Mixin.create()` / `reopen()` 的对象字面量，解析 `this.get('x')`、`this.x`、`this.send('action')`、`get(this, 'x')`，并沿 mixin 与服务注入继续解析，把动态 `this` 变成可跳转的符号。
+2. **Ember `this` 静态导航（`definition` / `completion` / `hover` provider）**：解析 `extend()` / `Mixin.create()` / `reopen()` 的对象字面量，解析 `this.get('x')`、`this.x`、`this.send('action')`、`get(this, 'x')`，并沿 mixin 与服务注入继续解析（含 `this.api.fetchUser()`、`this.get('api').fetchUser()`），把动态 `this` 变成可跳转的符号。
 
 ## 为什么需要它
 
@@ -80,6 +80,8 @@ export default Component.extend(SharedMixin, {
     this.get('sharedProp');   // → app/mixins/shared.js 中的 sharedProp
     this.get('api');          // → app/services/api.js
     this.get('mailer');       // → app/services/mail.js（service('mail')）
+    this.api.fetchUser();     // → app/services/api.js 中的 fetchUser()
+    this.get('api').fetchUser(); // → 同上
     this.actions.refresh();   // → actions.refresh()
     get(this, 'title');       // → title（@ember/object 的 get 辅助函数）
   },
@@ -98,7 +100,8 @@ export default Component.extend(SharedMixin, {
 | `this.set('x', …)`、`this.toggleProperty('x')`、`this.notifyPropertyChange('x')` | 同上 |
 | `this.x`、`this.x()` | 当前对象或 mixin 中的 `x`（含 computed 属性、方法、字段） |
 | `this.send('x')`、`this.actions.x` | `actions: { x() {} }` 中的 `x` |
-| `foo: service()` / `foo: service('bar')` / `@service foo` | `app/services/foo.js` 或 `app/services/bar.js`（找不到时跳回注入声明处） |
+| `foo: service()` / `foo: service('bar')` / `foo: inject()` / `@service foo` | `app/services/foo.js` 或 `app/services/bar.js`（找不到时跳回注入声明处） |
+| `this.foo.member` / `this.get('foo').member` / `get(this, 'foo').member` | 注入服务文件中的 `member`（含 mixin 中的成员），并在 `this.foo.` 后补全服务成员 |
 | `Component.extend(MyMixin, { … })` 中的 `this.x` | 同文件 `const MyMixin = Mixin.create({…})` 或 `import MyMixin from '.../mixins/...'` 中的 `x` |
 
 ### ELS 启用条件

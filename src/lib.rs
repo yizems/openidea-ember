@@ -282,6 +282,25 @@ export default Component.extend({
     }
 
     #[test]
+    fn definition_follows_injected_service_member_with_mock_host() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/app"));
+        host.add_file("app/services/api.js", "import Service from '@ember/service';\nexport default Service.extend({\n  fetchUser() {}\n});\n");
+        let chain = "import Component from '@ember/component';\nexport default Component.extend({\n  api: service(),\n  run() { this.api.fetchUser(); }\n});\n";
+        host.open_editor("/app/components/demo.js", "javascript", chain, &[]);
+        let doc = host.provider_document().unwrap();
+        let mut plugin = EmberPlugin::default();
+        let at = text::position(chain, chain.find("this.api.fetchUser()").unwrap() + "this.api.".len() + 2);
+        let locs = plugin.definition(&doc, at);
+        assert_eq!(locs.len(), 1, "service member should resolve");
+        // MockHost::find_files joins root + project-relative key (`app/services/api.js`).
+        assert_eq!(locs[0].path, "/app/app/services/api.js");
+        assert_eq!(locs[0].range.start.line, 2);
+        let hover = plugin.hover(&doc, at).unwrap();
+        assert!(hover.markdown.contains("via service"), "{}", hover.markdown);
+    }
+
+    #[test]
     fn empty_range_is_not_used_as_a_selection() {
         assert_eq!(Range::default().start, Position::new(0, 0));
     }

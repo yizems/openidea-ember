@@ -1,8 +1,9 @@
 id = "local.openidea-ember"
 name = "Ember.js"
-version = "0.1.0"
-description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), plus Ember-aware Go to Definition, completion and hover for `this`, `this.get(...)`, mixins, actions and services inside `extend({...})`."
+version = "0.1.1"
+description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), plus Ember-aware Go to Definition, completion and hover for `this`, `this.get(...)`, injected service members, mixins, actions and services inside `extend({...})`."
 authors = ["OpenIDEA user"]
+change-notes = "0.1.1 — follow injected service members (this.service.method, this.get('service').method) and support the inject() alias."
 license = "MIT"
 categories = ["languages", "frameworks"]
 engines.openidea = "^1.24"
