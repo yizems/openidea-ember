@@ -198,14 +198,14 @@ impl HostProject<'_> {
         };
         deps.sort_by(|a, b| common(b).cmp(&common(a)).then_with(|| a.cmp(b)));
         let base = root.trim_end_matches('/');
-        let budget = host::call_budget().answer_ms;
+        let started = std::time::Instant::now();
         let mut probes = 0usize;
         let mut found = None;
         let mut complete = deps.len() <= 200;
         'probe: for pkg in deps.iter().take(200) {
             for dir in ["addon/services", "app/services", "src/services", "services"] {
                 for ext in ["js", "ts"] {
-                    if probes >= MAX_ADDON_PROBES || budget.is_some_and(|ms| ms <= 5) {
+                    if probes >= MAX_ADDON_PROBES || started.elapsed() > std::time::Duration::from_millis(20) {
                         complete = false;
                         break 'probe;
                     }
@@ -563,24 +563,38 @@ export default Component.extend({
     }
 
     #[test]
-    fn addon_probe_respects_remaining_budget() {
-        let host = MockHost::install().with_capabilities(&["project.read"]);
+    fn addon_probe_cap_does_not_cache_incomplete_result() {
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
         host.set_project_root(Some("/app"));
-        host.add_file("/app/package.json", "{\"name\":\"app\",\"dependencies\":{\"demo-addon\":\"1.0.0\"}}");
-        let svc = "/app/node_modules/demo-addon/addon/services/demo.js";
+        let svc = "/app/node_modules/zzz-addon/addon/services/demo.js";
         host.add_file(svc, "export default Service.extend({ doWork() {} });");
+        let deps: Vec<String> = (0..200).map(|i| format!("\"addon-{i:03}\":\"1.0.0\"")).collect();
+        host.add_file(
+            "/app/package.json",
+            &format!(
+                "{{\"name\":\"app\",\"dependencies\":{{{}}},\"devDependencies\":{{\"zzz-addon\":\"1.0.0\"}}}}",
+                deps.join(",")
+            ),
+        );
         let src = "export default Service.extend({\n  demo: service(),\n  run() { this.demo.doWork(); }\n});\n";
         host.open_editor("/app/app/services/host.js", "javascript", src, &[]);
         let doc = host.provider_document().unwrap();
         let mut plugin = EmberPlugin::default();
         let at = text::position(src, src.find("this.demo.doWork()").unwrap() + "this.demo.".len() + 2);
 
-        host.set_call_budget(Some(4), 450);
         let early = plugin.definition(&doc, at);
-        assert!(early.iter().all(|l| l.path != svc), "should stop before budget expires");
+        assert!(early.iter().all(|l| l.path != svc), "should stop at probe cap");
         assert!(plugin.addon_services.borrow().is_none(), "aborted probe must not be cached");
 
-        host.set_call_budget(None, 5000);
+        host.add_file("/app/package.json", "{\"name\":\"app\",\"dependencies\":{\"zzz-addon\":\"1.0.0\"}}");
+        let fc = FilesChanged {
+            project: Some("/app".into()),
+            generation: None,
+            created: vec![],
+            modified: vec!["/app/package.json".into()],
+            removed: vec![],
+        };
+        plugin.handle_events(&[Event::FilesChanged(fc)], &host.invocation());
         let locs = plugin.definition(&doc, at);
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].path, svc);

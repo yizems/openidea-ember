@@ -1,9 +1,9 @@
 id = "local.openidea-ember"
 name = "Ember.js"
-version = "0.2.0"
+version = "0.2.1"
 description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), plus Ember-aware Go to Definition, completion and hover for `this` in classic extend() and native classes, injected services, mixins, templates, nested paths and addon services in node_modules."
 authors = ["OpenIDEA user"]
-change-notes = "0.2.0 — automatic cache invalidation on file changes, provider budget guard, native class @service support, template this navigation and nested object literal paths."
+change-notes = "0.2.1 — replace the API 1.26 call-budget host import with a local elapsed-time guard for compatibility with older IDE plugin hosts."
 license = "MIT"
 categories = ["languages", "frameworks"]
 engines.openidea = "^1.24"
