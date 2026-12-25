@@ -485,11 +485,21 @@ pub struct ThisRef {
     /// Base member for chained expressions such as `this.api.fetchUser()` or
     /// `this.get('api').fetchUser()`; the key is resolved inside that member.
     pub receiver: Option<String>,
+    /// Range of the last dot-separated segment, for completion replacement.
+    pub completion_range: Range,
 }
 
 impl ThisRef {
     fn new(key: impl Into<String>, range: Range, kind: ThisRefKind) -> Self {
-        Self { key: key.into(), range, kind, receiver: None }
+        let key = key.into();
+        let completion_range = match key.rfind('.') {
+            Some(at) => {
+                let col = range.start.character.saturating_add((at + 1) as u32).min(range.end.character);
+                Range::new(Position::new(range.start.line, col), range.end)
+            }
+            None => range,
+        };
+        Self { key, range, kind, receiver: None, completion_range }
     }
 
     fn with_receiver(mut self, receiver: impl Into<String>) -> Self {
@@ -789,6 +799,45 @@ fn collect_members(
     out
 }
 
+/// Loads a service's document, following `export { default } from '…'` re-exports.
+fn load_service_model(path: &str, project: &dyn ProjectAccess, root: &str) -> Option<(String, DocumentModel)> {
+    let mut current = path.to_owned();
+    let mut visited = HashSet::new();
+    for _ in 0..3 {
+        if !visited.insert(current.clone()) {
+            return None;
+        }
+        let text = project.read_file(&current)?;
+        let model = parse_model(&current, &text);
+        if model.bodies.first().is_some() {
+            let rel = current.trim_start_matches(root).trim_start_matches('/').to_owned();
+            return Some((rel, model));
+        }
+        let tokens = tokenize(&text);
+        let spec = tokens.windows(2).find(|w| {
+            w[0].kind != TokenKind::Str && w[0].text == "from" && w[1].kind == TokenKind::Str
+        }).map(|w| w[1].text.clone())?;
+        current = resolve_import_candidates(&current, &spec, root)
+            .into_iter()
+            .find(|c| c != &current && project.read_file(c).is_some())?;
+    }
+    None
+}
+
+/// Members of the service referenced by an injection `Member`.
+fn service_members(
+    injection: &Member,
+    project: &dyn ProjectAccess,
+    root: &str,
+) -> Option<(String, Vec<Member>)> {
+    let service_name = injection.service_name.as_deref().unwrap_or(&injection.name);
+    let path = project.find_service(&dashify(service_name))?;
+    let (rel, service) = load_service_model(&path, project, root)?;
+    let service_body = service.bodies.first()?;
+    let members = collect_members(&service, service_body, project, root, &mut HashSet::new(), 0);
+    Some((rel, members))
+}
+
 /// Members of the service referenced by `this.<receiver>` / `this.get('<receiver>')`.
 fn receiver_members(
     doc: &DocumentModel,
@@ -799,14 +848,7 @@ fn receiver_members(
 ) -> Option<(String, Vec<Member>)> {
     let current = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
     let injection = current.iter().find(|m| m.name == receiver && m.kind == MemberKind::Service)?;
-    let service_name = injection.service_name.as_deref().unwrap_or(receiver);
-    let path = project.find_service(&dashify(service_name))?;
-    let text = project.read_file(&path)?;
-    let service = parse_model(&path, &text);
-    let service_body = service.bodies.first()?;
-    let members = collect_members(&service, service_body, project, root, &mut HashSet::new(), 0);
-    let rel = path.trim_start_matches(root).trim_start_matches('/').to_owned();
-    Some((rel, members))
+    service_members(injection, project, root)
 }
 
 /// Resolves the Ember symbol at `at` to a definition target.
@@ -832,63 +874,77 @@ pub fn resolve_key(
 ) -> Option<Resolved> {
     let offset = text::offset(&doc.text, at)?;
     let body = doc.body_at(offset)?;
-
-    if let Some(base) = &r.receiver {
-        let (rel, members) = receiver_members(doc, body, base, project, root)?;
-        let first = r.key.split('.').next().unwrap_or(&r.key);
-        let member = members.iter().find(|m| m.name == first && m.kind != MemberKind::Action)?;
-        return Some(Resolved {
-            location: Location { path: member.path.clone(), range: member.range },
-            detail: format!(
-                "**{}** · {} in `{}` (via service `{}`)",
-                member.name,
-                member.kind.label(),
-                rel,
-                base
-            ),
-        });
-    }
-
     let members = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
-    let first = r.key.split('.').next().unwrap_or(&r.key);
 
-    let is_action = r.kind == ThisRefKind::Send;
+    // Chain of segments: `this.get('translations.locale')` -> ["translations", "locale"],
+    // `this.api.fetchUser()` -> ["api", "fetchUser"].
+    let mut segments: Vec<&str> = Vec::new();
+    if let Some(base) = &r.receiver {
+        segments.push(base.as_str());
+    }
+    segments.extend(r.key.split('.').filter(|s| !s.is_empty()));
+    let first = *segments.first()?;
+
+    let is_action = r.kind == ThisRefKind::Send && r.receiver.is_none();
     let pick = |prefer_action: bool| {
-        members.iter().find(|m| {
-            m.name == first && (m.kind == MemberKind::Action) == prefer_action
-        })
+        members
+            .iter()
+            .find(|m| m.name == first && (m.kind == MemberKind::Action) == prefer_action)
     };
-    let member = if is_action {
+    let mut current = if is_action {
         pick(true).or_else(|| pick(false))
     } else {
         pick(false).or_else(|| pick(true))
-    }?;
+    }?
+    .clone();
 
-    if member.kind == MemberKind::Service {
-        let service_name = member.service_name.as_deref().unwrap_or(&member.name);
-        let file = project.find_service(&dashify(service_name));
-        let (path, range, detail) = match file {
+    let mut location = if current.kind == MemberKind::Service {
+        let service_name = current.service_name.as_deref().unwrap_or(&current.name);
+        match project.find_service(&dashify(service_name)) {
             Some(path) => (
-                path.clone(),
-                Range::default(),
-                format!("**{}** · service `{}` → `{}`", member.name, service_name, path.trim_start_matches(root).trim_start_matches('/')),
+                Location { path: path.clone(), range: Range::default() },
+                format!(
+                    "**{}** · service `{}` → `{}`",
+                    current.name,
+                    service_name,
+                    path.trim_start_matches(root).trim_start_matches('/')
+                ),
             ),
             None => (
-                member.path.clone(),
-                member.range,
-                format!("**{}** · service `{}` injection", member.name, service_name),
+                Location { path: current.path.clone(), range: current.range },
+                format!("**{}** · service `{}` injection", current.name, service_name),
             ),
-        };
-        return Some(Resolved { location: Location { path, range }, detail });
-    }
+        }
+    } else {
+        (
+            Location { path: current.path.clone(), range: current.range },
+            format!("**{}** · {} in `{}`", current.name, current.kind.label(), current.origin),
+        )
+    };
 
-    let detail = format!(
-        "**{}** · {} in `{}`",
-        member.name,
-        member.kind.label(),
-        member.origin
-    );
-    Some(Resolved { location: Location { path: member.path.clone(), range: member.range }, detail })
+    let mut via = vec![first.to_owned()];
+    for &seg in &segments[1..] {
+        if current.kind != MemberKind::Service {
+            break;
+        }
+        let Some((rel, svc_members)) = service_members(&current, project, root) else { break };
+        let Some(next) = svc_members.iter().find(|m| m.name == seg && m.kind != MemberKind::Action) else {
+            break;
+        };
+        location = (
+            Location { path: next.path.clone(), range: next.range },
+            format!(
+                "**{}** · {} in `{}` (via `{}`)",
+                next.name,
+                next.kind.label(),
+                rel,
+                via.join(".")
+            ),
+        );
+        via.push(seg.to_owned());
+        current = next.clone();
+    }
+    Some(Resolved { location: location.0, detail: location.1 })
 }
 
 /// Member names visible from `this` at `at`, for completion.
@@ -900,10 +956,21 @@ pub fn this_members(
 ) -> Vec<Member> {
     let Some(offset) = text::offset(&doc.text, at) else { return Vec::new() };
     let Some(body) = doc.body_at(offset) else { return Vec::new() };
-    let mut out = if let Some(base) = this_ref_at(doc, at).and_then(|r| r.receiver) {
-        receiver_members(doc, body, &base, project, root).map(|(_, m)| m).unwrap_or_default()
-    } else {
-        collect_members(doc, body, project, root, &mut HashSet::new(), 0)
+    let mut out = match this_ref_at(doc, at) {
+        Some(r) if r.receiver.is_some() => {
+            let base = r.receiver.as_deref().unwrap();
+            receiver_members(doc, body, base, project, root).map(|(_, m)| m).unwrap_or_default()
+        }
+        Some(r) if r.key.contains('.') => {
+            let (base, _) = r.key.split_once('.').unwrap();
+            let current = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
+            current
+                .iter()
+                .find(|m| m.name == base && m.kind == MemberKind::Service)
+                .and_then(|m| service_members(m, project, root).map(|(_, list)| list))
+                .unwrap_or_default()
+        }
+        _ => collect_members(doc, body, project, root, &mut HashSet::new(), 0),
     };
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
@@ -1118,7 +1185,7 @@ export default Component.extend({
             let got = resolve_definition(&doc, at, &ChainProject, "").unwrap_or_else(|| panic!("no definition for {expr}"));
             assert_eq!(got.location.path, expected_file, "{expr}");
             assert_eq!(got.location.range.start.line, expected_line, "{expr}");
-            assert!(got.detail.contains("via service"), "{expr}: {}", got.detail);
+            assert!(got.detail.contains("via `"), "{expr}: {}", got.detail);
         }
     }
 
@@ -1166,6 +1233,51 @@ export default Component.extend(Shared, Scoped, {
         let at = caret_in(src, "this.scopedProp", "this.".len() + 1);
         let got = resolve_definition(&doc, at, &Addons, "/app").unwrap();
         assert_eq!(got.location.path, "/app/node_modules/@scope/ui/src/mixins/scoped.js");
+    }
+
+    #[test]
+    fn resolves_dotted_get_path_into_service() {
+        const I18N_SERVICE: &str = "import Ember from \"ember\";\nconst Parent = Ember.Service || Ember.Object;\nexport default Parent.extend(Evented, {\n  locale: null,\n  locales: computed(getLocales),\n  t(key) {}\n});\n";
+        struct I18n;
+        impl ProjectAccess for I18n {
+            fn read_file(&self, path: &str) -> Option<String> {
+                match path {
+                    "/app/app/services/translations.js" => Some("export { default } from 'ember-translations/services/translations';".into()),
+                    "/app/node_modules/ember-translations/addon/services/translations.js" => Some(I18N_SERVICE.into()),
+                    _ => None,
+                }
+            }
+            fn find_service(&self, name: &str) -> Option<String> {
+                (name == "translations").then(|| "/app/app/services/translations.js".to_owned())
+            }
+        }
+        let src = r#"import Component from '@ember/component';
+export default Component.extend({
+  translations: service(),
+  getLang() {
+    let value = this.get('translations.locale');
+    this.set('translations.locale', 'en');
+    this.get('translations.');
+  }
+});
+"#;
+        let doc = parse_model("/app/components/demo.js", src);
+        let at = caret_in(src, "this.get('translations.locale')", "this.get('translations.".len());
+        let r = this_ref_at(&doc, at).unwrap();
+        assert_eq!(r.completion_range.start.character - r.range.start.character, "translations.".len() as u32);
+        let got = resolve_definition(&doc, at, &I18n, "/app").unwrap();
+        assert_eq!(got.location.path, "/app/node_modules/ember-translations/addon/services/translations.js");
+        assert_eq!(got.location.range.start.line, 3);
+        assert!(got.detail.contains("via `translations`"), "{}", got.detail);
+
+        let at = caret_in(src, "this.set('translations.locale'", "this.set('translations.".len());
+        let got = resolve_definition(&doc, at, &I18n, "/app").unwrap();
+        assert_eq!(got.location.range.start.line, 3);
+
+        let at = caret_in(src, "this.get('translations.')", "this.get('translations.".len());
+        let members = this_members(&doc, at, &I18n, "/app");
+        let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"locale"), "{names:?}");
     }
 
     #[test]

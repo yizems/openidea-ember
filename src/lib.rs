@@ -291,17 +291,18 @@ impl Providers for EmberPlugin {
         let root = project.root.clone();
         let members = this_members(&model, at, &project, &root);
         let want_action = r.kind == ThisRefKind::Send;
+        let prefix = r.key.rsplit('.').next().unwrap_or("");
 
         let mut out = Vec::new();
         for member in members {
             if want_action && member.kind != MemberKind::Action {
                 continue;
             }
-            if !member.name.starts_with(&r.key) {
+            if !member.name.starts_with(prefix) {
                 continue;
             }
             let mut item = CompletionItem::new(&member.name, completion_kind(member.kind));
-            item.replace = Some(r.range);
+            item.replace = Some(r.completion_range);
             item.detail = Some(match member.kind {
                 MemberKind::Service => format!("service · {}", member.service_name.as_deref().unwrap_or("")),
                 other => format!("{} · {}", other.label(), member.origin),
@@ -424,7 +425,7 @@ export default Component.extend({
         assert_eq!(locs[0].path, "/app/app/services/api.js");
         assert_eq!(locs[0].range.start.line, 2);
         let hover = plugin.hover(&doc, at).unwrap();
-        assert!(hover.markdown.contains("via service"), "{}", hover.markdown);
+        assert!(hover.markdown.contains("via `"), "{}", hover.markdown);
     }
 
     #[test]

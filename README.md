@@ -102,6 +102,7 @@ export default Component.extend(SharedMixin, {
 | `this.send('x')`、`this.actions.x` | `actions: { x() {} }` 中的 `x` |
 | `foo: service()` / `foo: service('bar')` / `foo: inject()` / `@service foo` | `app/services/foo.js` 或 `app/services/bar.js`（找不到时跳回注入声明处） |
 | `this.foo.member` / `this.get('foo').member` / `get(this, 'foo').member` | 注入服务文件中的 `member`（含 mixin 中的成员），并在 `this.foo.` 后补全服务成员 |
+| `this.get('translations.locale')` / `this.set('translations.locale', …)` / `get(this, 'translations.locale')` | 沿点分路径进入注入服务，跳到服务实现中的 `locale`（含 `app/services` 重导出跟随）；输入 `this.get('translations.')` 补全服务成员 |
 | `Component.extend(MyMixin, { … })` 中的 `this.x` | 同文件 `const MyMixin = Mixin.create({…})` 或 `import MyMixin from '.../mixins/...'` 中的 `x`（含 `node_modules` 中的 addon mixin：`my-addon/mixins/foo`、`@scope/addon/mixins/foo`） |
 | 由 addon 提供、在 `app/services/<name>.js` 中 `export { default } from 'my-addon/services/<name>'` 的服务 | 跟随重导出跳到 `node_modules/<pkg>/addon/services/<name>.js` 等实际实现文件 |
 | 没有 `app/services` 重导出的 addon 服务（如 `loadingIndicator: service()` → `this.loadingIndicator.hide()`） | 按根 `package.json` 依赖探测 `node_modules/<pkg>/{addon,app,src,services}/services/<name>.js`，跳到服务实现成员 |
