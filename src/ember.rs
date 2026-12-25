@@ -1951,6 +1951,109 @@ pub fn index_edges(path: &str, text: &str) -> (Vec<(String, Range)>, Vec<(String
 }
 
 /// Candidate backing JS/TS files for a classic Ember template path.
+/// Kind of a sibling file in an Ember route/controller/template/component family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelatedKind {
+    Route,
+    Controller,
+    Template,
+    Component,
+}
+
+impl RelatedKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Route => "Route",
+            Self::Controller => "Controller",
+            Self::Template => "Template",
+            Self::Component => "Component",
+        }
+    }
+}
+
+/// Candidate sibling paths for any router, controller, template or component file.
+/// Covers classic app/addon trees and pods layout; callers filter to existing files.
+pub fn related_file_candidates(path: &str, root: &str) -> Vec<(RelatedKind, String)> {
+    let root = root.trim_end_matches('/');
+    let rel = if root.is_empty() {
+        path.trim_start_matches('/').to_owned()
+    } else {
+        path.strip_prefix(root).unwrap_or(path).trim_start_matches('/').to_owned()
+    };
+    let current = if root.is_empty() { path.to_owned() } else { format!("{root}/{rel}") };
+    let (dir, file) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
+    let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+    let mut out = Vec::new();
+    let mut push = |kind: RelatedKind, candidate: String| {
+        let abs = if root.is_empty() { candidate } else { format!("{root}/{candidate}") };
+        if abs != current {
+            out.push((kind, abs));
+        }
+    };
+    if !matches!(ext, "js" | "ts" | "hbs" | "handlebars") {
+        return out;
+    }
+
+    // Pods layout: <dir>/{route,controller,template,component}.<ext>
+    if !dir.is_empty() && matches!(stem, "route" | "controller" | "template" | "component") {
+        for (kind, name, exts) in [
+            (RelatedKind::Route, "route", &["js", "ts"][..]),
+            (RelatedKind::Controller, "controller", &["js", "ts"][..]),
+            (RelatedKind::Template, "template", &["hbs"][..]),
+            (RelatedKind::Component, "component", &["js", "ts"][..]),
+        ] {
+            for e in exts {
+                push(kind, format!("{dir}/{name}.{e}"));
+            }
+        }
+        return out;
+    }
+
+    let strip = |prefix: &str| dir.strip_prefix(prefix).map(|s| s.trim_start_matches('/'));
+    let (base, rest, is_component) = if let Some(rest) = strip("app/templates/components")
+        .or_else(|| strip("addon/templates/components"))
+    {
+        let base = if dir.starts_with("addon/") { "addon" } else { "app" };
+        (base, rest, true)
+    } else if let Some(rest) = strip("app/components").or_else(|| strip("addon/components")) {
+        let base = if dir.starts_with("addon/") { "addon" } else { "app" };
+        (base, rest, true)
+    } else if let Some(rest) = strip("app/routes")
+        .or_else(|| strip("addon/routes"))
+        .or_else(|| strip("app/controllers"))
+        .or_else(|| strip("addon/controllers"))
+        .or_else(|| strip("app/templates"))
+        .or_else(|| strip("addon/templates"))
+    {
+        let base = if dir.starts_with("addon/") { "addon" } else { "app" };
+        (base, rest, false)
+    } else {
+        return out;
+    };
+    let name = if rest.is_empty() { stem.to_owned() } else { format!("{rest}/{stem}") };
+
+    if is_component {
+        for e in ["js", "ts"] {
+            push(RelatedKind::Component, format!("{base}/components/{name}.{e}"));
+        }
+        push(RelatedKind::Template, format!("{base}/components/{name}.hbs"));
+        push(RelatedKind::Template, format!("{base}/templates/components/{name}.hbs"));
+    } else {
+        for e in ["js", "ts"] {
+            push(RelatedKind::Route, format!("{base}/routes/{name}.{e}"));
+        }
+        for e in ["js", "ts"] {
+            push(RelatedKind::Controller, format!("{base}/controllers/{name}.{e}"));
+        }
+        push(RelatedKind::Template, format!("{base}/templates/{name}.hbs"));
+        push(RelatedKind::Route, format!("{base}/{name}/route.js"));
+        push(RelatedKind::Controller, format!("{base}/{name}/controller.js"));
+        push(RelatedKind::Template, format!("{base}/{name}/template.hbs"));
+    }
+    out
+}
+
+/// Candidate backing JS/TS files for a classic Ember template path.
 pub fn template_backing_candidates(template_path: &str, root: &str) -> Vec<String> {
     let root = root.trim_end_matches('/');
     let rel = template_path.strip_prefix(root).unwrap_or(template_path).trim_start_matches('/');
@@ -2566,6 +2669,32 @@ export default Component.extend({
         assert_eq!(keys.len(), 4);
         assert_eq!(keys[1].1.start, Position::new(0, 7));
         assert_eq!(keys[1].1.end, Position::new(0, 12));
+    }
+
+    #[test]
+    fn related_file_candidates_follow_classic_and_pods_conventions() {
+        let route = related_file_candidates("/app/app/routes/posts/detail.js", "/app");
+        assert!(route.contains(&(RelatedKind::Controller, "/app/app/controllers/posts/detail.js".into())));
+        assert!(route.contains(&(RelatedKind::Template, "/app/app/templates/posts/detail.hbs".into())));
+        assert!(!route.iter().any(|(_, p)| p == "/app/app/routes/posts/detail.js"));
+
+        let tpl = related_file_candidates("/app/app/templates/posts/detail.hbs", "/app");
+        assert!(tpl.contains(&(RelatedKind::Route, "/app/app/routes/posts/detail.js".into())));
+        assert!(tpl.contains(&(RelatedKind::Controller, "/app/app/controllers/posts/detail.ts".into())));
+
+        let ctrl = related_file_candidates("/app/app/controllers/posts/detail.ts", "/app");
+        assert_eq!(ctrl.first().unwrap().0, RelatedKind::Route);
+        assert!(ctrl.contains(&(RelatedKind::Template, "/app/app/templates/posts/detail.hbs".into())));
+
+        let pods = related_file_candidates("/app/app/pods/posts/controller.js", "/app");
+        assert!(pods.contains(&(RelatedKind::Route, "/app/app/pods/posts/route.js".into())));
+        assert!(pods.contains(&(RelatedKind::Template, "/app/app/pods/posts/template.hbs".into())));
+
+        let comp = related_file_candidates("/app/app/templates/components/demo-card.hbs", "/app");
+        assert!(comp.contains(&(RelatedKind::Component, "/app/app/components/demo-card.js".into())));
+        assert!(comp.contains(&(RelatedKind::Template, "/app/app/components/demo-card.hbs".into())));
+
+        assert!(related_file_candidates("/app/package.json", "/app").is_empty());
     }
 
     #[test]

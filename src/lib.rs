@@ -12,9 +12,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use openidea_plugin::hover::{Hover, HoverProvider};
+use openidea_plugin::language_features::{CodeLens, LanguageFeatures};
 use openidea_plugin::indexing::{Anchor, Document as IndexDocument, DocumentIndexer, Edges};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, Providers};
-use openidea_plugin::{Error, Event, Invocation, Location, Plugin, Position, Range, host, register_plugin, text};
+use openidea_plugin::{Error, Event, Invocation, Location, PickItem, Plugin, Position, Range, host, register_plugin, text};
 
 mod ember;
 use ember::{DocumentModel, MemberKind, ProjectAccess, ThisRefKind, parse_model, this_ref_at};
@@ -82,7 +83,13 @@ impl EmberPlugin {
     }
 
     fn host_project(&self) -> HostProject<'_> {
-        let project = host::invoking_project();
+        self.host_project_for(None)
+    }
+
+    /// Providers without an invocation project (e.g. code lenses) still get
+    /// the deepest open project containing `path`.
+    fn host_project_for(&self, path: Option<&str>) -> HostProject<'_> {
+        let project = host::invoking_project().or_else(|| path.and_then(host::project_of));
         let root = project.as_ref().and_then(|p| p.root().ok()).unwrap_or_default();
         HostProject { root, project, plugin: self }
     }
@@ -392,6 +399,20 @@ impl HostProject<'_> {
     }
 }
 
+impl HostProject<'_> {
+    /// Existing sibling files of a route/controller/template/component.
+    fn related_files(&self, path: &str) -> Vec<(ember::RelatedKind, String)> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (kind, candidate) in ember::related_file_candidates(path, &self.root) {
+            if seen.insert(candidate.clone()) && self.read_file(&candidate).is_some() {
+                out.push((kind, candidate));
+            }
+        }
+        out
+    }
+}
+
 impl ProjectAccess for HostProject<'_> {
     fn read_file(&self, path: &str) -> Option<String> {
         let abs = self.abs(path);
@@ -482,11 +503,42 @@ impl ProjectAccess for HostProject<'_> {
 }
 
 impl Plugin for EmberPlugin {
-    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+    fn run_command(&mut self, id: &str, ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         match id {
             "clear-cache" => {
                 self.clear_all_caches();
                 Ok(Some("Ember index cache cleared".into()))
+            }
+            "goto-related" => {
+                let target = match arg {
+                    Some(path) => Some(path.to_owned()),
+                    None => {
+                        let current = ctx.editor().map(|e| e.path());
+                        let candidates = current
+                            .as_deref()
+                            .map(|p| self.host_project().related_files(p))
+                            .unwrap_or_default();
+                        match candidates.len() {
+                            0 => None,
+                            1 => Some(candidates.into_iter().next().unwrap().1),
+                            _ => {
+                                let items: Vec<PickItem> = candidates
+                                    .iter()
+                                    .map(|(kind, path)| {
+                                        let name = path.rsplit('/').next().unwrap_or(path);
+                                        PickItem::new(path, &format!("{} · {}", kind.label(), name))
+                                            .description(path)
+                                    })
+                                    .collect();
+                                host::pick("Go to related Ember file", &items)?
+                            }
+                        }
+                    }
+                };
+                if let Some(path) = target {
+                    host::open_location(&path, 0, 0)?;
+                }
+                Ok(None)
             }
             _ => Err(Error::NotFound(id.into())),
         }
@@ -692,7 +744,22 @@ impl DocumentIndexer for EmberPlugin {
     }
 }
 
-register_plugin!(EmberPlugin, providers, hover, indexing);
+impl LanguageFeatures for EmberPlugin {
+    fn code_lenses(&mut self, doc: &Document) -> Vec<CodeLens> {
+        self.host_project_for(Some(&doc.path))
+            .related_files(&doc.path)
+            .into_iter()
+            .map(|(kind, path)| CodeLens {
+                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                title: format!("Go to {}", kind.label()),
+                command: "goto-related".to_owned(),
+                argument: Some(path),
+            })
+            .collect()
+    }
+}
+
+register_plugin!(EmberPlugin, providers, hover, indexing, language_features);
 
 #[cfg(test)]
 mod tests {
@@ -990,5 +1057,42 @@ export default Component.extend({
     #[test]
     fn empty_range_is_not_used_as_a_selection() {
         assert_eq!(Range::default().start, Position::new(0, 0));
+    }
+
+    #[test]
+    fn code_lenses_and_goto_related_navigate_to_siblings() {
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        host.set_project_root(Some("/app"));
+        host.add_file("app/controllers/demo.js", "export default Controller.extend({});");
+        host.add_file("app/templates/demo.hbs", "{{this.title}}");
+        host.open_editor("/app/app/routes/demo.js", "javascript", "export default Route.extend({});", &[]);
+        let doc = host.provider_document().unwrap();
+        let mut plugin = EmberPlugin::default();
+
+        let lenses = plugin.code_lenses(&doc);
+        assert_eq!(lenses.len(), 2);
+        assert_eq!(lenses[0].title, "Go to Controller");
+        assert_eq!(lenses[0].command, "goto-related");
+        assert_eq!(lenses[0].argument.as_deref(), Some("/app/app/controllers/demo.js"));
+        assert_eq!(lenses[1].title, "Go to Template");
+
+        let ctx = host.invocation();
+        plugin.run_command("goto-related", &ctx, Some("/app/app/templates/demo.hbs")).unwrap();
+        assert_eq!(host.opened_locations(), vec![("/app/app/templates/demo.hbs".into(), 0, 0)]);
+    }
+
+    #[test]
+    fn goto_related_without_argument_picks_a_sibling() {
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        host.set_project_root(Some("/app"));
+        host.add_file("app/controllers/demo.js", "export default Controller.extend({});");
+        host.add_file("app/templates/demo.hbs", "{{this.title}}");
+        host.open_editor("/app/app/routes/demo.js", "javascript", "export default Route.extend({});", &[]);
+        let mut plugin = EmberPlugin::default();
+
+        host.answer_next_prompt(Some(&["/app/app/controllers/demo.js"]));
+        let ctx = host.invocation();
+        plugin.run_command("goto-related", &ctx, None).unwrap();
+        assert_eq!(host.opened_locations(), vec![("/app/app/controllers/demo.js".into(), 0, 0)]);
     }
 }

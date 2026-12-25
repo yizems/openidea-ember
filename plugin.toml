@@ -52,7 +52,7 @@ install-hint = "npm i -g @ember-tooling/ember-language-server"
 
 # Resolves Ember dynamic `this` in classic extend()/Mixin.create() objects.
 [[contributes.providers]]
-kinds = ["definition", "completion", "hover"]
+kinds = ["definition", "completion", "hover", "code-lenses"]
 languages = ["javascript", "typescript", "glimmer", "handlebars"]
 
 # Ember `this` calls are dynamic strings/property accesses invisible to tsserver;
@@ -64,3 +64,13 @@ extensions = ["js", "ts", "gjs", "gts", "hbs", "handlebars", "yaml", "yml", "jso
 id = "clear-cache"
 title = "Ember: Clear Index Cache"
 category = "Ember"
+
+[[contributes.commands]]
+id = "goto-related"
+title = "Ember: Go to Related File"
+category = "Ember"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "goto-related"
+when = "editorLangId == javascript || editorLangId == typescript || editorLangId == glimmer || editorLangId == handlebars"
