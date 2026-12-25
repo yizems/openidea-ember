@@ -1,6 +1,6 @@
 # Ember.js for OpenIDEA
 
-让 OpenIDEA 真正理解 Ember 的 `this`：在经典 `extend({...})`、原生 class 和 `.hbs` 模板里，`this` / `this.get('...')` / `this.服务.方法` 都能通过 **⌘B** 或 **⌘+鼠标左键** 跳转，并支持补全与悬停。同时集成 [Ember Language Server (ELS)](https://github.com/ember-tooling/ember-language-server)。
+让 OpenIDEA 真正理解 Ember 的 `this`：在经典 `extend({...})`、原生 class 和 `.hbs` 模板里，`this` / `this.get('...')` / `this.服务.方法` 都能通过 **⌘B** 或 **⌘+鼠标左键** 跳转，并支持补全与悬停；在 Route / Controller / Template / Component 之间也可一键跳转到对应文件。同时集成 [Ember Language Server (ELS)](https://github.com/ember-tooling/ember-language-server)。
 
 ## 它解决什么问题
 
@@ -16,9 +16,10 @@ ELS 补上了模板、组件、helper、model、route、transform 和 `ember-tem
 | --- | --- | --- |
 | 声明式贡献 | `plugin.toml` + `languages/*.toml` | 新增 `.hbs` / `.gjs` / `.gts` 语言定义，并在 Ember 项目中挂载 ELS（stdio） |
 | Ember 静态导航 | WASM `definition` / `completion` / `hover` provider | 解析 `extend()` / 原生 class / `.hbs` 中的 `this` 引用、action、翻译 key 与 CSS class |
+| 相关文件跳转 | WASM `code-lenses` + 编辑器右键菜单 + 命令 | 在 Route / Controller / Template / Component 之间按 Ember 约定跳转 |
 | 项目索引 | `documentIndexers` | 发布 `definitions` / `references` 锚点，使 **Find Usages**、Code Vision 与「从定义点回调用处」对动态 `this` 调用生效 |
 
-两层与 `vtsls` 的结果由 IDE 合并，不会互相覆盖。
+各层与 `vtsls` 的结果由 IDE 合并，不会互相覆盖；所有功能仅在 Ember 工程中启用。
 
 ## 安装
 
@@ -42,7 +43,7 @@ openidea-plugin link    # 链接到 IDE 插件目录
 | 权限 | 风险 | 用途 | 拒绝后的影响 |
 | --- | --- | --- | --- |
 | `process:ember-language-server` | 高 | 启动 ELS（stdio） | 仅 ELS 的模板/约定功能不可用，`this` 导航仍可用 |
-| `project.read` | 低 | 读取 `app/mixins`、`app/services`、`package.json` 等 | 仅解析当前文件，跨文件 mixin / 注入服务成员失效 |
+| `project.read` | 低 | 判定 Ember 工程标记，并读取 `app/mixins`、`app/services`、`package.json` 等 | 无法判定工程类型，插件所有功能停用 |
 | `events` | 低 | 监听 `files-changed` 自动清缓存 | 需手动运行 **Ember: Clear Index Cache** |
 
 ### 安装 ELS（可选但推荐）
@@ -159,19 +160,29 @@ export default class Demo extends Component {
 - `app/components/<name>.hbs`（colocated）→ `app/components/<name>.js`
 - Pods 布局 `<dir>/template.hbs` → `<dir>/controller.js`、`<dir>/component.js`、`<dir>/route.js`
 
-### ELS 启用条件
+## 在 Route / Controller / Template 之间跳转
 
-ELS 只在项目根含以下任一标记时启动，避免影响普通 JS/HTML 项目：
+在 `.js` / `.ts` / `.gjs` / `.gts` / `.hbs` 文件里，以下三种方式都能跳到对应的其他文件（只列出实际存在的同族文件）：
+
+- **首行 CodeLens**：文件顶部显示 `Go to Route` / `Go to Controller` / `Go to Template` / `Go to Component` 链接，点击直达；
+- **编辑区右键菜单**：`Ember: Go to Related File`，唯一候选直接打开，多个候选弹出选择列表；
+- **查找操作（⌘⇧A）**：`Ember: Go to Related File`。
+
+支持经典 `app/` / `addon/` 目录（含嵌套路由，如 `app/routes/posts/detail.js` ↔ `app/controllers/posts/detail.js` ↔ `app/templates/posts/detail.hbs`）、colocated 组件与 Pods 布局（`<dir>/route.js`、`controller.js`、`template.hbs`）。
+
+### Ember 工程启用条件
+
+整个插件（providers、索引、右键菜单、CodeLens、ELS）仅在 Ember 工程中启用，判定条件是项目根含以下任一标记：
 
 - `ember-cli-build.js`
 - `package.json` 的 `dependencies` / `devDependencies` 含 `ember-source`
 - `package.json` 的 `devDependencies` 含 `ember-cli`
 
-可以在 **设置 › 语言和框架 › 语言服务器** 中按名称 `ember-language-server` 禁用、改写命令或覆盖 `features`（例如只保留 `diagnostics`）。
+右键菜单额外要求根目录存在 `ember-cli-build.js`。可以在 **设置 › 语言和框架 › 语言服务器** 中按名称 `ember-language-server` 禁用、改写命令或覆盖 `features`（例如只保留 `diagnostics`）。
 
 ## 缓存与性能
 
-- 当前文档、跨文件内容、service 路径列表与 addon 探测结果都缓存在插件实例内存中；
+- 当前文档、跨文件解析模型、展开后的成员列表、翻译与 CSS 的解析索引、service 路径列表与 addon 探测结果都缓存在插件实例内存中，并按变更路径精确失效；
 - 项目文件变化由 `files-changed` 事件自动使相关缓存失效，也可通过 **查找操作**（⌘⇧A）中的 **Ember: Clear Index Cache** 手动清空；
 - 编辑器 provider 有约 50 ms 应答预算，addon 探测在达到次数上限或耗时约 20 ms 时会提前退出，且不缓存未完成结果。
 
@@ -189,12 +200,12 @@ ELS 只在项目根含以下任一标记时启动，避免影响普通 JS/HTML �
 
 ```text
 openidea-ember/
-├── plugin.toml                 # 清单：能力、语言、语言服务器、providers、命令
+├── plugin.toml                 # 清单：能力、语言、语言服务器、providers、菜单、命令
 ├── languages/
 │   ├── handlebars.toml         # .hbs / .handlebars 语言定义 + ELS
 │   └── glimmer.toml            # .gjs / .gts 语言定义 + ELS
 ├── src/
-│   ├── lib.rs                  # 插件入口：Providers / HoverProvider / 事件清缓存 / 命令
+│   ├── lib.rs                  # 插件入口：Providers / Hover / CodeLens / 事件清缓存 / 命令
 │   └── ember.rs                # 纯函数实现：词法分析、作用域建模、this 与模板解析（含单元测试）
 ├── dist/plugin.wasm            # openidea-plugin build 产物
 ├── Cargo.toml

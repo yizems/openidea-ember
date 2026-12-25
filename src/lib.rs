@@ -30,6 +30,7 @@ type AddonServiceCache = Option<(String, HashMap<String, Option<String>>)>;
 type ParsedIndex = Vec<(String, HashMap<String, Range>)>;
 type TranslationCache = Option<(String, Rc<ParsedIndex>)>;
 type CssCache = Option<(String, Rc<ParsedIndex>)>;
+type EmberProjectCache = Option<(String, bool)>;
 
 /// Cap probes for a single missing service so the ~50 ms provider budget is respected.
 const MAX_ADDON_PROBES: usize = 320;
@@ -49,6 +50,7 @@ struct EmberPlugin {
     addon_services: RefCell<AddonServiceCache>,
     translations: RefCell<TranslationCache>,
     css: RefCell<CssCache>,
+    ember_project: RefCell<EmberProjectCache>,
 }
 
 impl EmberPlugin {
@@ -84,6 +86,11 @@ impl EmberPlugin {
 
     fn host_project(&self) -> HostProject<'_> {
         self.host_project_for(None)
+    }
+
+    /// All plugin features are active only inside Ember.js projects.
+    fn enabled(&self, path: &str) -> bool {
+        self.host_project_for(Some(path)).is_ember_project()
     }
 
     /// Providers without an invocation project (e.g. code lenses) still get
@@ -400,6 +407,28 @@ impl HostProject<'_> {
 }
 
 impl HostProject<'_> {
+    /// Whether the opened project is an Ember.js project, matching the ELS root markers.
+    fn is_ember_project(&self) -> bool {
+        let root = self.root.clone();
+        if let Some((cached_root, enabled)) = self.plugin.ember_project.borrow().as_ref()
+            && *cached_root == root
+        {
+            return *enabled;
+        }
+        let enabled = self.read_file("ember-cli-build.js").is_some()
+            || self.read_file("package.json").is_some_and(|text| {
+                serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|json| {
+                    ["dependencies", "devDependencies"].iter().any(|section| {
+                        json.get(section).and_then(|v| v.as_object()).is_some_and(|map| {
+                            map.contains_key("ember-source") || map.contains_key("ember-cli")
+                        })
+                    })
+                })
+            });
+        *self.plugin.ember_project.borrow_mut() = Some((root, enabled));
+        enabled
+    }
+
     /// Existing sibling files of a route/controller/template/component.
     fn related_files(&self, path: &str) -> Vec<(ember::RelatedKind, String)> {
         let mut out = Vec::new();
@@ -510,6 +539,10 @@ impl Plugin for EmberPlugin {
                 Ok(Some("Ember index cache cleared".into()))
             }
             "goto-related" => {
+                let current = ctx.editor().map(|e| e.path());
+                if !self.enabled(current.as_deref().unwrap_or("")) {
+                    return Ok(None);
+                }
                 let target = match arg {
                     Some(path) => Some(path.to_owned()),
                     None => {
@@ -571,6 +604,7 @@ impl EmberPlugin {
         self.addon_services.borrow_mut().take();
         self.translations.borrow_mut().take();
         self.css.borrow_mut().take();
+        self.ember_project.borrow_mut().take();
     }
 
     /// Invalidates only the changed paths and the derived caches that depend on them.
@@ -605,6 +639,9 @@ impl EmberPlugin {
             self.services.borrow_mut().take();
             self.addon_services.borrow_mut().take();
         }
+        if changed.iter().any(|p| p.ends_with("package.json") || p.ends_with("ember-cli-build.js")) {
+            self.ember_project.borrow_mut().take();
+        }
         if changed.iter().any(|p| p.ends_with("package.json") || p.contains("node_modules/")) {
             self.deps.borrow_mut().take();
             self.addon_services.borrow_mut().take();
@@ -622,6 +659,7 @@ impl EmberPlugin {
 
 impl Providers for EmberPlugin {
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        if !self.enabled(&doc.path) { return Vec::new(); }
         if let Some((name, _)) = self.class_ref(doc, at) {
             let project = self.host_project();
             return project
@@ -647,6 +685,7 @@ impl Providers for EmberPlugin {
     }
 
     fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        if !self.enabled(&doc.path) { return Vec::new(); }
         if let Some((name, range)) = self.class_ref(doc, at) {
             let project = self.host_project();
             return project
@@ -703,6 +742,7 @@ impl Providers for EmberPlugin {
 
 impl HoverProvider for EmberPlugin {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        if !self.enabled(&doc.path) { return None; }
         if let Some((name, range)) = self.class_ref(doc, at) {
             let project = self.host_project();
             let (path, _) = project.find_css_class(&name)?;
@@ -734,6 +774,9 @@ fn completion_kind(kind: MemberKind) -> CompletionKind {
 
 impl DocumentIndexer for EmberPlugin {
     fn index(&mut self, doc: &IndexDocument) -> Edges {
+        if !self.enabled(&doc.path) {
+            return Edges { definitions: Vec::new(), references: Vec::new(), aliases: Vec::new(), markers: Vec::new() };
+        }
         let (defs, refs) = ember::index_edges(&doc.path, &doc.text);
         Edges {
             definitions: defs.into_iter().map(|(key, range)| Anchor { key, range }).collect(),
@@ -746,6 +789,7 @@ impl DocumentIndexer for EmberPlugin {
 
 impl LanguageFeatures for EmberPlugin {
     fn code_lenses(&mut self, doc: &Document) -> Vec<CodeLens> {
+        if !self.enabled(&doc.path) { return Vec::new(); }
         self.host_project_for(Some(&doc.path))
             .related_files(&doc.path)
             .into_iter()
@@ -766,6 +810,14 @@ mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
     use openidea_plugin::{FilesChanged, Range};
+
+    /// A mock project with the Ember CLI root marker.
+    fn ember_host(caps: &[&str]) -> MockHost {
+        let host = MockHost::install().with_capabilities(caps);
+        host.set_project_root(Some("/app"));
+        host.add_file("ember-cli-build.js", "module.exports = {};\n");
+        host
+    }
 
     const SRC: &str = r#"import Component from '@ember/component';
 export default Component.extend({
@@ -788,8 +840,7 @@ export default Component.extend({
 
     #[test]
     fn definition_and_hover_work_with_mock_host() {
-        let host = MockHost::install().with_capabilities(&["project.read"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read"]);
         host.open_editor("/app/components/demo.js", "javascript", SRC, &[]);
         let doc = host.provider_document().unwrap();
         let mut plugin = EmberPlugin::default();
@@ -810,8 +861,7 @@ export default Component.extend({
 
     #[test]
     fn completion_lists_this_members() {
-        let host = MockHost::install().with_capabilities(&["project.read"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read"]);
         host.open_editor("/app/components/demo.js", "javascript", SRC, &[]);
         let doc = host.provider_document().unwrap();
         let at = caret(SRC, "this.get('title')");
@@ -835,8 +885,7 @@ export default Component.extend({
 
     #[test]
     fn definition_follows_injected_service_member_with_mock_host() {
-        let host = MockHost::install().with_capabilities(&["project.read"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read"]);
         host.add_file("app/services/api.js", "import Service from '@ember/service';\nexport default Service.extend({\n  fetchUser() {}\n});\n");
         let chain = "import Component from '@ember/component';\nexport default Component.extend({\n  api: service(),\n  run() { this.api.fetchUser(); }\n});\n";
         host.open_editor("/app/components/demo.js", "javascript", chain, &[]);
@@ -854,8 +903,7 @@ export default Component.extend({
 
     #[test]
     fn addon_service_reexport_resolves_into_node_modules() {
-        let host = MockHost::install().with_capabilities(&["project.read"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read"]);
         host.add_file("app/services/api.js", "export { default } from 'my-addon/services/api';\n");
         host.add_file(
             "/app/node_modules/my-addon/addon/services/api.js",
@@ -874,8 +922,7 @@ export default Component.extend({
 
     #[test]
     fn addon_service_without_reexport_resolves_from_package_json_deps() {
-        let host = MockHost::install().with_capabilities(&["project.read"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read"]);
         host.add_file(
             "/app/package.json",
             "{\"name\":\"my-app\",\"dependencies\":{\"other-addon\":\"1.0.0\",\"demo-addon\":\"1.0.0\"}}",
@@ -898,8 +945,7 @@ export default Component.extend({
 
     #[test]
     fn files_changed_invalidates_caches() {
-        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read", "events"]);
         let mut plugin = EmberPlugin::default();
         plugin.files.borrow_mut().insert("/app/app/services/demo.js".into(), Some("old".into()));
         plugin.deps.borrow_mut().take();
@@ -926,8 +972,7 @@ export default Component.extend({
 
     #[test]
     fn invalidating_one_js_file_keeps_unrelated_caches() {
-        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read", "events"]);
         let mut plugin = EmberPlugin::default();
         plugin.files.borrow_mut().insert("/app/app/components/demo.js".into(), Some("old".into()));
         plugin.files.borrow_mut().insert("/app/translations/en.yaml".into(), Some("demo: hi".into()));
@@ -955,8 +1000,7 @@ export default Component.extend({
 
     #[test]
     fn addon_probe_cap_does_not_cache_incomplete_result() {
-        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read", "events"]);
         let svc = "/app/node_modules/zzz-addon/addon/services/demo.js";
         host.add_file(svc, "export default Service.extend({ doWork() {} });");
         let deps: Vec<String> = (0..200).map(|i| format!("\"addon-{i:03}\":\"1.0.0\"")).collect();
@@ -993,8 +1037,7 @@ export default Component.extend({
 
     #[test]
     fn template_this_navigates_to_backing_controller() {
-        let host = MockHost::install().with_capabilities(&["project.read"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read"]);
         host.add_file(
             "app/controllers/demo.js",
             "import Controller from '@ember/controller';\nexport default Controller.extend({\n  title: 'Hello',\n  count: 0\n});\n",
@@ -1018,8 +1061,7 @@ export default Component.extend({
 
     #[test]
     fn translation_helper_resolves_to_yaml_with_mock_host() {
-        let host = MockHost::install().with_capabilities(&["project.read"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read"]);
         host.add_file("/app/translations/en.yaml", "demo:\n  heading: Hello\n");
         let tpl = "<h1 @title={{t \"demo.heading\"}}>Hi</h1>\n";
         host.open_editor("/app/app/templates/demo/page.hbs", "handlebars", tpl, &[]);
@@ -1040,8 +1082,7 @@ export default Component.extend({
 
     #[test]
     fn template_class_resolves_to_css_with_mock_host() {
-        let host = MockHost::install().with_capabilities(&["project.read"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read"]);
         host.add_file("/app/app/styles/app.css", "body { margin: 0; }\n.demo-group {\n  color: red;\n}\n");
         let tpl = "<div class=\"demo-group contact-numbers\"></div>\n";
         host.open_editor("/app/app/templates/demo/page.hbs", "handlebars", tpl, &[]);
@@ -1055,14 +1096,37 @@ export default Component.extend({
     }
 
     #[test]
+    fn features_are_disabled_outside_ember_projects() {
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        host.set_project_root(Some("/app"));
+        host.add_file("/app/app/controllers/demo.js", "export default Controller.extend({ title: 'Hi' });");
+        host.add_file("/app/app/templates/demo.hbs", "{{this.title}}");
+        let tpl = "<div>{{this.title}}</div>\n";
+        host.open_editor("/app/app/templates/demo.hbs", "handlebars", tpl, &[]);
+        let doc = host.provider_document().unwrap();
+        let mut plugin = EmberPlugin::default();
+        let at = text::position(tpl, tpl.find("this.title").unwrap() + 3);
+
+        assert!(plugin.definition(&doc, at).is_empty());
+        assert!(plugin.completion(&doc, at, None).is_empty());
+        assert!(plugin.hover(&doc, at).is_none());
+        assert!(plugin.code_lenses(&doc).is_empty());
+        let index_doc = IndexDocument { path: doc.path.clone(), text: tpl.to_owned(), symbols: Vec::new() };
+        let edges = plugin.index(&index_doc);
+        assert!(edges.definitions.is_empty() && edges.references.is_empty());
+        let ctx = host.invocation();
+        plugin.run_command("goto-related", &ctx, None).unwrap();
+        assert!(host.opened_locations().is_empty());
+    }
+
+    #[test]
     fn empty_range_is_not_used_as_a_selection() {
         assert_eq!(Range::default().start, Position::new(0, 0));
     }
 
     #[test]
     fn code_lenses_and_goto_related_navigate_to_siblings() {
-        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read", "events"]);
         host.add_file("app/controllers/demo.js", "export default Controller.extend({});");
         host.add_file("app/templates/demo.hbs", "{{this.title}}");
         host.open_editor("/app/app/routes/demo.js", "javascript", "export default Route.extend({});", &[]);
@@ -1083,8 +1147,7 @@ export default Component.extend({
 
     #[test]
     fn goto_related_without_argument_picks_a_sibling() {
-        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
-        host.set_project_root(Some("/app"));
+        let host = ember_host(&["project.read", "events"]);
         host.add_file("app/controllers/demo.js", "export default Controller.extend({});");
         host.add_file("app/templates/demo.hbs", "{{this.title}}");
         host.open_editor("/app/app/routes/demo.js", "javascript", "export default Route.extend({});", &[]);
