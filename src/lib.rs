@@ -20,20 +20,29 @@ mod ember;
 use ember::{DocumentModel, MemberKind, ProjectAccess, ThisRefKind, parse_model, this_ref_at};
 
 type DocCache = HashMap<String, (u64, Rc<DocumentModel>)>;
-type FileCache = HashMap<String, Option<String>>;
-type ServiceCache = Option<(String, Vec<String>)>;
-type AddonDepsCache = Option<(String, Vec<String>, String)>;
+type FileCache = HashMap<String, Option<Rc<str>>>;
+type ModelCache = HashMap<String, (u64, Rc<DocumentModel>)>;
+type MemberCache = HashMap<(String, u64, usize, usize), Rc<Vec<ember::Member>>>;
+type ServiceCache = Option<(String, Rc<Vec<String>>)>;
+type AddonDepsCache = Option<(String, Rc<Vec<String>>, String)>;
 type AddonServiceCache = Option<(String, HashMap<String, Option<String>>)>;
-type TranslationCache = Option<(String, Vec<(String, String)>)>;
-type CssCache = Option<(String, Vec<(String, String)>)>;
+type ParsedIndex = Vec<(String, HashMap<String, Range>)>;
+type TranslationCache = Option<(String, Rc<ParsedIndex>)>;
+type CssCache = Option<(String, Rc<ParsedIndex>)>;
 
 /// Cap probes for a single missing service so the ~50 ms provider budget is respected.
 const MAX_ADDON_PROBES: usize = 320;
+const MAX_DOC_CACHE: usize = 128;
+const MAX_FILE_CACHE: usize = 4096;
+const MAX_MODEL_CACHE: usize = 128;
+const MAX_MEMBER_CACHE: usize = 128;
 
 #[derive(Default)]
 struct EmberPlugin {
     docs: RefCell<DocCache>,
     files: RefCell<FileCache>,
+    models: RefCell<ModelCache>,
+    members: RefCell<MemberCache>,
     services: RefCell<ServiceCache>,
     deps: RefCell<AddonDepsCache>,
     addon_services: RefCell<AddonServiceCache>,
@@ -44,13 +53,16 @@ struct EmberPlugin {
 impl EmberPlugin {
     fn model(&self, doc: &Document) -> Rc<DocumentModel> {
         let mut cache = self.docs.borrow_mut();
-        if cache.len() > 64 {
-            cache.clear();
-        }
         if let Some((version, model)) = cache.get(&doc.path)
             && *version == doc.version
         {
             return model.clone();
+        }
+        if cache.len() >= MAX_DOC_CACHE {
+            let evict: Vec<String> = cache.keys().take(MAX_DOC_CACHE / 4).cloned().collect();
+            for key in evict {
+                cache.remove(&key);
+            }
         }
         let model = if doc.text.len() > ember::MAX_INDEX_BYTES {
             Rc::new(DocumentModel {
@@ -59,6 +71,8 @@ impl EmberPlugin {
                 tokens: Vec::new(),
                 bodies: Vec::new(),
                 imports: Vec::new(),
+                fingerprint: 0,
+                line_starts: Vec::new(),
             })
         } else {
             Rc::new(parse_model(&doc.path, &doc.text))
@@ -87,8 +101,7 @@ impl EmberPlugin {
             let tpl = self.model(doc);
             let r = ember::template_ref_at(&tpl, at)?;
             for path in ember::template_backing_candidates(&doc.path, &root) {
-                let Some(text) = project.read_file(&path) else { continue };
-                let model = Rc::new(parse_model(&path, &text));
+                let Some(model) = project.model(&path) else { continue };
                 if let Some(body) = model.bodies.first().cloned() {
                     return Some((model, body, r, project));
                 }
@@ -151,21 +164,22 @@ impl HostProject<'_> {
     /// Follows an addon service re-export (`export { default } from 'my-addon/services/api'`)
     /// into `node_modules`, where the IDE's project index does not reach.
     fn follow_reexport(&self, path: &str) -> Option<String> {
-        let text = self.read_file(path)?;
-        let tokens = ember::tokenize(&text);
+        let model = self.model(path)?;
+        let src = &model.text;
+        let tokens = &model.tokens;
         let is_ident = |t: &ember::Token| t.kind != ember::TokenKind::Str;
         for i in 0..tokens.len() {
-            if !is_ident(&tokens[i]) || tokens[i].text != "export" {
+            if !is_ident(&tokens[i]) || tokens[i].text(src) != "export" {
                 continue;
             }
             let end = (i + 8).min(tokens.len().saturating_sub(1));
             for j in (i + 1)..end {
-                if is_ident(&tokens[j]) && tokens[j].text == "from" && tokens[j + 1].kind == ember::TokenKind::Str {
+                if is_ident(&tokens[j]) && tokens[j].text(src) == "from" && tokens[j + 1].kind == ember::TokenKind::Str {
                     let names = &tokens[i + 1..j];
-                    if !names.iter().any(|t| t.text == "default" || t.text == "*") {
+                    if !names.iter().any(|t| t.text(src) == "default" || t.text(src) == "*") {
                         continue;
                     }
-                    let spec = tokens[j + 1].text.clone();
+                    let spec = tokens[j + 1].text(src).clone();
                     let current = self.abs(path);
                     for candidate in ember::resolve_import_candidates(path, &spec, &self.root) {
                         if candidate == current || candidate == path {
@@ -183,7 +197,7 @@ impl HostProject<'_> {
 
     /// Dependency names from root `package.json`, prioritised by shared prefix with
     /// the app / requested service name so addon services are found with few probes.
-    fn addon_deps(&self) -> (Vec<String>, String) {
+    fn addon_deps(&self) -> (Rc<Vec<String>>, String) {
         let root = self.root.clone();
         if let Some((cached_root, deps, app_name)) = self.plugin.deps.borrow().as_ref()
             && cached_root == &root
@@ -207,6 +221,7 @@ impl HostProject<'_> {
                 }
             }
         }
+        let deps = Rc::new(deps);
         *self.plugin.deps.borrow_mut() = Some((root, deps.clone(), app_name.clone()));
         (deps, app_name)
     }
@@ -221,7 +236,8 @@ impl HostProject<'_> {
         {
             return result.clone();
         }
-        let (mut deps, app_name) = self.addon_deps();
+        let (cached_deps, app_name) = self.addon_deps();
+        let mut deps = (*cached_deps).clone();
         let dash = ember::dashify(name);
         let common = |pkg: &str| {
             let app = pkg.chars().zip(app_name.chars()).take_while(|(x, y)| x == y).count();
@@ -261,102 +277,116 @@ impl HostProject<'_> {
         found
     }
 
-    /// Translation files discovered from the IDE's project index, cached per root.
-    fn translation_files(&self) -> Vec<(String, String)> {
+    /// Parsed translation keys per file, cached per project root.
+    fn translation_index(&self) -> Rc<ParsedIndex> {
         let root = self.root.clone();
-        if let Some((cached_root, files)) = self.plugin.translations.borrow().as_ref()
+        if let Some((cached_root, index)) = self.plugin.translations.borrow().as_ref()
             && cached_root == &root
         {
-            return files.clone();
+            return index.clone();
         }
+        let index = Rc::new(self.build_translation_index());
+        *self.plugin.translations.borrow_mut() = Some((root, index.clone()));
+        index
+    }
+
+    fn build_translation_index(&self) -> ParsedIndex {
         let Some(project) = &self.project else { return Vec::new() };
         let mut paths = Vec::new();
         for glob in ["translations/**/*", "app/translations/**/*"] {
             paths.extend(project.find_files(glob, 256).unwrap_or_default());
         }
-        let mut files = Vec::new();
+        let mut index = Vec::new();
         for path in paths {
             if !(path.ends_with(".yaml") || path.ends_with(".yml") || path.ends_with(".json")) {
                 continue;
             }
             if let Some(text) = self.read_file(&path) {
-                files.push((path, text));
+                let mut map = HashMap::new();
+                for (key, range) in ember::translation_keys(&path, &text) {
+                    map.entry(key).or_insert(range);
+                }
+                index.push((path, map));
             }
         }
-        *self.plugin.translations.borrow_mut() = Some((root, files.clone()));
-        files
+        index
     }
 
     fn find_translation(&self, key: &str) -> Option<(String, Range)> {
-        let files = self.translation_files();
+        let index = self.translation_index();
         let is_english = |path: &str| {
             let lower = path.to_ascii_lowercase();
             lower.contains("/en.") || lower.contains("/en-") || lower.contains("/en_") || lower.contains("/en/")
         };
-        for (path, text) in files.iter().filter(|(p, _)| is_english(p)).chain(files.iter()) {
-            if let Some((_, range)) = ember::translation_keys(path, text).into_iter().find(|(k, _)| k == key) {
-                return Some((path.clone(), range));
+        for (path, map) in index.iter().filter(|(p, _)| is_english(p)).chain(index.iter()) {
+            if let Some(range) = map.get(key) {
+                return Some((path.clone(), *range));
             }
         }
         None
     }
 
     fn all_translation_keys(&self) -> Vec<String> {
-        let mut keys = Vec::new();
-        for (path, text) in self.translation_files() {
-            for (key, _) in ember::translation_keys(&path, &text) {
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-            }
+        let index = self.translation_index();
+        let mut keys = std::collections::HashSet::new();
+        for (_, map) in index.iter() {
+            keys.extend(map.keys().cloned());
         }
+        let mut keys: Vec<String> = keys.into_iter().collect();
         keys.sort();
         keys
     }
 
-    fn css_files(&self) -> Vec<(String, String)> {
+    /// Parsed CSS classes per file, cached per project root.
+    fn css_index(&self) -> Rc<ParsedIndex> {
         let root = self.root.clone();
-        if let Some((cached_root, files)) = self.plugin.css.borrow().as_ref()
+        if let Some((cached_root, index)) = self.plugin.css.borrow().as_ref()
             && cached_root == &root
         {
-            return files.clone();
+            return index.clone();
         }
+        let index = Rc::new(self.build_css_index());
+        *self.plugin.css.borrow_mut() = Some((root, index.clone()));
+        index
+    }
+
+    fn build_css_index(&self) -> ParsedIndex {
         let Some(project) = &self.project else { return Vec::new() };
         let mut paths = Vec::new();
         for glob in ["app/styles/**/*", "styles/**/*"] {
             paths.extend(project.find_files(glob, 512).unwrap_or_default());
         }
-        let mut files = Vec::new();
+        let mut index = Vec::new();
         for path in paths {
             if !(path.ends_with(".css") || path.ends_with(".scss") || path.ends_with(".less")) {
                 continue;
             }
             if let Some(text) = self.read_file(&path) {
-                files.push((path, text));
+                let mut map = HashMap::new();
+                for (name, range) in ember::css_classes(&path, &text) {
+                    map.entry(name).or_insert(range);
+                }
+                index.push((path, map));
             }
         }
-        *self.plugin.css.borrow_mut() = Some((root, files.clone()));
-        files
+        index
     }
 
     fn find_css_class(&self, name: &str) -> Option<(String, Range)> {
-        for (path, text) in self.css_files() {
-            if let Some((_, range)) = ember::css_classes(&path, &text).into_iter().find(|(n, _)| n == name) {
-                return Some((path, range));
+        for (path, map) in self.css_index().iter() {
+            if let Some(range) = map.get(name) {
+                return Some((path.clone(), *range));
             }
         }
         None
     }
 
     fn all_css_classes(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for (path, text) in self.css_files() {
-            for (name, _) in ember::css_classes(&path, &text) {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
+        let mut names = std::collections::HashSet::new();
+        for (_, map) in self.css_index().iter() {
+            names.extend(map.keys().cloned());
         }
+        let mut names: Vec<String> = names.into_iter().collect();
         names.sort();
         names
     }
@@ -366,11 +396,53 @@ impl ProjectAccess for HostProject<'_> {
     fn read_file(&self, path: &str) -> Option<String> {
         let abs = self.abs(path);
         if let Some(cached) = self.plugin.files.borrow().get(&abs) {
-            return cached.clone();
+            return cached.as_ref().map(|s| s.to_string());
         }
         let text = self.project.as_ref().and_then(|p| p.read_file(&abs).ok());
-        self.plugin.files.borrow_mut().insert(abs, text.clone());
+        let mut cache = self.plugin.files.borrow_mut();
+        if cache.len() >= MAX_FILE_CACHE {
+            cache.clear();
+        }
+        cache.insert(abs, text.as_deref().map(Rc::from));
         text
+    }
+
+    fn model(&self, path: &str) -> Option<Rc<DocumentModel>> {
+        let abs = self.abs(path);
+        let text = self.read_file(&abs)?;
+        let key = ember::fingerprint(&text);
+        let mut cache = self.plugin.models.borrow_mut();
+        if let Some((cached_key, model)) = cache.get(&abs)
+            && *cached_key == key
+        {
+            return Some(model.clone());
+        }
+        if cache.len() >= MAX_MODEL_CACHE {
+            let evict: Vec<String> = cache.keys().take(MAX_MODEL_CACHE / 4).cloned().collect();
+            for k in evict {
+                cache.remove(&k);
+            }
+        }
+        let model = Rc::new(parse_model(&abs, &text));
+        cache.insert(abs, (key, model.clone()));
+        Some(model)
+    }
+
+    fn body_members(&self, doc: &DocumentModel, body: &ember::ObjectBody, root: &str) -> Vec<ember::Member> {
+        let key = (doc.path.clone(), doc.fingerprint, body.start, body.end);
+        if let Some(cached) = self.plugin.members.borrow().get(&key) {
+            return cached.as_ref().clone();
+        }
+        let members = Rc::new(ember::collect_members(doc, body, self, root, &mut std::collections::HashSet::new(), 0));
+        let mut cache = self.plugin.members.borrow_mut();
+        if cache.len() >= MAX_MEMBER_CACHE {
+            let evict: Vec<_> = cache.keys().take(MAX_MEMBER_CACHE / 4).cloned().collect();
+            for k in evict {
+                cache.remove(&k);
+            }
+        }
+        cache.insert(key, members.clone());
+        members.as_ref().clone()
     }
 
     fn find_service(&self, name: &str) -> Option<String> {
@@ -380,7 +452,7 @@ impl ProjectAccess for HostProject<'_> {
                 Some((root, paths)) if root == &self.root => paths.clone(),
                 _ => {
                     drop(cache);
-                    let paths = self.service_paths();
+                    let paths = Rc::new(self.service_paths());
                     *self.plugin.services.borrow_mut() = Some((self.root.clone(), paths.clone()));
                     paths
                 }
@@ -440,6 +512,8 @@ impl EmberPlugin {
     fn clear_all_caches(&mut self) {
         self.docs.borrow_mut().clear();
         self.files.borrow_mut().clear();
+        self.models.borrow_mut().clear();
+        self.members.borrow_mut().clear();
         self.services.borrow_mut().take();
         self.deps.borrow_mut().take();
         self.addon_services.borrow_mut().take();
@@ -447,32 +521,49 @@ impl EmberPlugin {
         self.css.borrow_mut().take();
     }
 
-    /// Drops cached documents for changed paths and cross-file caches when
-    /// project files that affect Ember resolution change.
+    /// Invalidates only the changed paths and the derived caches that depend on them.
     fn invalidate_changed(&mut self, changed: &[String]) {
-        self.docs.borrow_mut().retain(|path, _| !changed.iter().any(|c| c == path));
-        let relevant = changed.iter().any(|p| {
-            p.ends_with("package.json")
-                || p.contains("/services/")
-                || p.contains("/mixins/")
-                || p.contains("/addon/")
-                || p.ends_with(".js")
-                || p.ends_with(".ts")
-                || p.ends_with(".hbs")
-        });
-        if relevant {
-            self.files.borrow_mut().clear();
+        let root = host::invoking_project().and_then(|p| p.root().ok()).unwrap_or_default();
+        let base = root.trim_end_matches('/');
+        let abs = |c: &str| -> String {
+            if c.starts_with('/') || base.is_empty() {
+                c.to_owned()
+            } else {
+                format!("{base}/{c}")
+            }
+        };
+        {
+            let mut docs = self.docs.borrow_mut();
+            let mut files = self.files.borrow_mut();
+            let mut models = self.models.borrow_mut();
+            for c in changed {
+                let a = abs(c);
+                docs.remove(c);
+                docs.remove(&a);
+                files.remove(c);
+                files.remove(&a);
+                models.remove(c);
+                models.remove(&a);
+            }
+        }
+        self.members.borrow_mut().clear();
+        if changed.iter().any(|p| {
+            p.contains("services/") || p.ends_with("service.js") || p.ends_with("service.ts")
+        }) {
             self.services.borrow_mut().take();
             self.addon_services.borrow_mut().take();
-            if changed.iter().any(|p| p.ends_with("package.json")) {
-                self.deps.borrow_mut().take();
-            }
-            if changed.iter().any(|p| p.contains("translations/") && (p.ends_with(".yaml") || p.ends_with(".yml") || p.ends_with(".json"))) {
-                self.translations.borrow_mut().take();
-            }
-            if changed.iter().any(|p| p.ends_with(".css") || p.ends_with(".scss") || p.ends_with(".less")) {
-                self.css.borrow_mut().take();
-            }
+        }
+        if changed.iter().any(|p| p.ends_with("package.json") || p.contains("node_modules/")) {
+            self.deps.borrow_mut().take();
+            self.addon_services.borrow_mut().take();
+        }
+        if changed.iter().any(|p| {
+            p.contains("translations/") && (p.ends_with(".yaml") || p.ends_with(".yml") || p.ends_with(".json"))
+        }) {
+            self.translations.borrow_mut().take();
+        }
+        if changed.iter().any(|p| p.ends_with(".css") || p.ends_with(".scss") || p.ends_with(".less")) {
+            self.css.borrow_mut().take();
         }
     }
 }
@@ -764,6 +855,35 @@ export default Component.extend({
         assert!(plugin.files.borrow().is_empty());
         assert!(plugin.docs.borrow().is_empty());
         assert!(plugin.addon_services.borrow().is_none());
+    }
+
+    #[test]
+    fn invalidating_one_js_file_keeps_unrelated_caches() {
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        host.set_project_root(Some("/app"));
+        let mut plugin = EmberPlugin::default();
+        plugin.files.borrow_mut().insert("/app/app/components/demo.js".into(), Some("old".into()));
+        plugin.files.borrow_mut().insert("/app/translations/en.yaml".into(), Some("demo: hi".into()));
+        *plugin.deps.borrow_mut() = Some(("/app".into(), Rc::new(vec!["demo-addon".into()]), "app".into()));
+        *plugin.translations.borrow_mut() = Some((
+            "/app".into(),
+            Rc::new(vec![("/app/translations/en.yaml".into(), HashMap::from([(
+                "demo".into(),
+                Range::default(),
+            )]))]),
+        ));
+        let fc = FilesChanged {
+            project: Some("/app".into()),
+            generation: None,
+            created: vec![],
+            modified: vec!["/app/app/components/demo.js".into()],
+            removed: vec![],
+        };
+        plugin.handle_events(&[Event::FilesChanged(fc)], &host.invocation());
+        assert!(!plugin.files.borrow().contains_key("/app/app/components/demo.js"));
+        assert!(plugin.files.borrow().contains_key("/app/translations/en.yaml"));
+        assert!(plugin.deps.borrow().is_some());
+        assert!(plugin.translations.borrow().is_some());
     }
 
     #[test]

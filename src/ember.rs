@@ -3,9 +3,42 @@
 //! Everything here is pure (no host calls), so it can be unit tested with `cargo test`
 //! and runs comfortably inside the ~50 ms editor provider budget.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use openidea_plugin::{Location, Position, Range, text};
+
+/// Fast, dependency-free content fingerprint for cache keys.
+pub fn fingerprint(src: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &b in src.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Byte offsets of every line start, including a leading 0.
+pub fn line_starts(src: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    starts.push(0);
+    for (i, _) in src.match_indices('\n') {
+        starts.push(i + 1);
+    }
+    starts
+}
+
+fn utf16_len(s: &str) -> u32 {
+    s.chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+/// Range of `len` bytes starting at `offset` on `line_no` (UTF-16 columns).
+fn range_on_line(line_no: u32, line_start: usize, src: &str, offset: usize, len: usize) -> Range {
+    let col = utf16_len(&src[line_start..offset]);
+    let end_col = col + utf16_len(&src[offset..offset + len]);
+    Range::new(Position::new(line_no, col), Position::new(line_no, end_col))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -18,9 +51,9 @@ pub enum TokenKind {
 #[derive(Clone, Debug)]
 pub struct Token {
     pub kind: TokenKind,
-    /// For `Str`, the unescaped string contents; otherwise the source text.
-    pub text: String,
-    /// Byte offsets of `text` in the source (for `Str`, excludes the quotes).
+    /// Unescaped string contents when the literal contained escapes; otherwise `None`.
+    unescaped: Option<String>,
+    /// Byte offsets of the token text in the source (for `Str`, excludes the quotes).
     pub start: usize,
     pub end: usize,
     /// Byte offsets including the quotes of a string literal.
@@ -29,12 +62,23 @@ pub struct Token {
 }
 
 impl Token {
-    fn at(&self, src: &str) -> Range {
-        Range::new(text::position(src, self.start), text::position(src, self.end))
+    fn at(&self, line_starts: &[usize], src: &str) -> Range {
+        let start_line = line_starts.partition_point(|&s| s <= self.start).saturating_sub(1);
+        let end_line = line_starts.partition_point(|&s| s <= self.end).saturating_sub(1);
+        let start = range_on_line(start_line as u32, line_starts[start_line], src, self.start, 0).start;
+        let end = range_on_line(end_line as u32, line_starts[end_line], src, self.end, 0).start;
+        Range::new(start, end)
     }
 
-    fn is(&self, s: &str) -> bool {
-        self.kind != TokenKind::Str && self.text == s
+    pub fn text<'a>(&'a self, src: &'a str) -> Cow<'a, str> {
+        match &self.unescaped {
+            Some(s) => Cow::Borrowed(s.as_str()),
+            None => Cow::Borrowed(&src[self.start..self.end]),
+        }
+    }
+
+    fn is(&self, src: &str, s: &str) -> bool {
+        self.kind != TokenKind::Str && &src[self.start..self.end] == s
     }
 }
 
@@ -66,14 +110,16 @@ pub fn tokenize(src: &str) -> Vec<Token> {
         }
         // Strings (single, double, template). Template interpolations are opaque.
         if matches!(c, b'\'' | b'"' | b'`') {
-            let quote = c as char;
+            let quote = c;
             let raw_start = i;
             i += 1;
             let content_start = i;
+            let mut copied_up_to = i;
             let mut unescaped = String::new();
             while i < src.len() {
-                let ch = src[i..].chars().next().unwrap();
-                if ch == '\\' {
+                let b = bytes[i];
+                if b == b'\\' {
+                    unescaped.push_str(&src[copied_up_to..i]);
                     i += 1;
                     let Some(esc) = src[i..].chars().next() else { break };
                     i += esc.len_utf8();
@@ -84,21 +130,25 @@ pub fn tokenize(src: &str) -> Vec<Token> {
                         '0' => unescaped.push('\0'),
                         other => unescaped.push(other),
                     }
+                    copied_up_to = i;
                     continue;
                 }
-                if ch == quote {
+                if b == quote {
                     break;
                 }
-                unescaped.push(ch);
-                i += ch.len_utf8();
+                i += 1;
             }
             let content_end = i.min(src.len());
+            let unescaped = (copied_up_to != content_start).then(|| {
+                unescaped.push_str(&src[copied_up_to..content_end]);
+                unescaped
+            });
             if i < src.len() {
                 i += 1;
             }
             out.push(Token {
                 kind: TokenKind::Str,
-                text: unescaped,
+                unescaped,
                 start: content_start,
                 end: content_end,
                 raw_start,
@@ -106,39 +156,49 @@ pub fn tokenize(src: &str) -> Vec<Token> {
             });
             continue;
         }
-        // Identifiers
-        let ch = src[i..].chars().next().unwrap();
-        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' || (!ch.is_ascii() && ch.is_alphabetic()) {
-            let start = i;
-            i += ch.len_utf8();
-            while i < src.len() {
-                let next = src[i..].chars().next().unwrap();
-                if next.is_ascii_alphanumeric() || next == '_' || next == '$' || (!next.is_ascii() && next.is_alphanumeric()) {
-                    i += next.len_utf8();
-                } else {
+        // Identifiers (ASCII fast path; UTF-8 names are decoded only when present)
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80 {
+            let ch = src[i..].chars().next().unwrap();
+            if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' || (!ch.is_ascii() && ch.is_alphabetic()) {
+                let start = i;
+                i += ch.len_utf8();
+                while i < src.len() {
+                    let b = bytes[i];
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                        i += 1;
+                        continue;
+                    }
+                    if b >= 0x80 {
+                        let next = src[i..].chars().next().unwrap();
+                        if next.is_alphanumeric() {
+                            i += next.len_utf8();
+                            continue;
+                        }
+                    }
                     break;
                 }
+                out.push(Token {
+                    kind: TokenKind::Ident,
+                    unescaped: None,
+                    start,
+                    end: i,
+                    raw_start: start,
+                    raw_end: i,
+                });
+                continue;
             }
-            out.push(Token {
-                kind: TokenKind::Ident,
-                text: src[start..i].to_owned(),
-                start,
-                end: i,
-                raw_start: start,
-                raw_end: i,
-            });
-            continue;
         }
         let start = i;
+        let ch = src[i..].chars().next().unwrap();
         i += ch.len_utf8();
-        let kind = if "{}[]()<>.,:;?=+-*/%!&|^~".contains(ch) {
+        let kind = if ch.is_ascii() && "{}[]()<>.,:;?=+-*/%!&|^~".contains(ch) {
             TokenKind::Punct
         } else {
             TokenKind::Other
         };
         out.push(Token {
             kind,
-            text: ch.to_string(),
+            unescaped: None,
             start,
             end: i,
             raw_start: start,
@@ -202,15 +262,17 @@ pub struct DocumentModel {
     pub tokens: Vec<Token>,
     pub bodies: Vec<ObjectBody>,
     pub imports: Vec<Import>,
+    pub fingerprint: u64,
+    pub line_starts: Vec<usize>,
 }
 
 /// Index of the closing delimiter matching the opener at `open`, or `None`.
-fn matching(tokens: &[Token], open: usize, opener: &str, closer: &str) -> Option<usize> {
+fn matching(tokens: &[Token], src: &str, open: usize, opener: &str, closer: &str) -> Option<usize> {
     let mut depth = 0usize;
     for j in open..tokens.len() {
-        if tokens[j].is(opener) {
+        if tokens[j].is(src, opener) {
             depth += 1;
-        } else if tokens[j].is(closer) {
+        } else if tokens[j].is(src, closer) {
             depth -= 1;
             if depth == 0 {
                 return Some(j);
@@ -221,13 +283,13 @@ fn matching(tokens: &[Token], open: usize, opener: &str, closer: &str) -> Option
 }
 
 /// Splits token range `[start, end)` by top-level commas (bracket depth 0).
-fn split_args(tokens: &[Token], start: usize, end: usize) -> Vec<(usize, usize)> {
+fn split_args(tokens: &[Token], src: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut item = start;
     for k in start..end {
-        let t = &tokens[k].text;
-        match t.as_str() {
+        let t = tokens[k].text(src);
+        match t.as_ref() {
             "(" | "{" | "[" => depth += 1,
             ")" | "}" | "]" => depth -= 1,
             "," if depth == 0 => {
@@ -245,43 +307,43 @@ fn split_args(tokens: &[Token], start: usize, end: usize) -> Vec<(usize, usize)>
     out
 }
 
-fn parse_imports(tokens: &[Token]) -> Vec<Import> {
+fn parse_imports(tokens: &[Token], src: &str) -> Vec<Import> {
     let mut out = Vec::new();
     for i in 0..tokens.len() {
-        if !tokens[i].is("import") || (i > 0 && tokens[i - 1].kind == TokenKind::Ident) {
+        if !tokens[i].is(src, "import") || (i > 0 && tokens[i - 1].kind == TokenKind::Ident) {
             continue;
         }
         let mut j = i + 1;
         let mut locals = Vec::new();
         let mut path: Option<String> = None;
-        while j < tokens.len() && !tokens[j].is(";") {
+        while j < tokens.len() && !tokens[j].is(src, ";") {
             if tokens[j].kind == TokenKind::Str {
-                path = Some(tokens[j].text.clone());
+                path = Some(tokens[j].text(src).into_owned());
                 break;
             }
-            if tokens[j].is("from") {
+            if tokens[j].is(src, "from") {
                 j += 1;
                 continue;
             }
-            if tokens[j].is("*") {
-                if j + 2 < tokens.len() && tokens[j + 1].is("as") && tokens[j + 2].kind == TokenKind::Ident {
-                    locals.push(tokens[j + 2].text.clone());
+            if tokens[j].is(src, "*") {
+                if j + 2 < tokens.len() && tokens[j + 1].is(src, "as") && tokens[j + 2].kind == TokenKind::Ident {
+                    locals.push(tokens[j + 2].text(src).into_owned());
                     j += 3;
                     continue;
                 }
-            } else if tokens[j].is("{") {
-                let Some(close) = matching(tokens, j, "{", "}") else { break };
-                for (a, b) in split_args(tokens, j + 1, close) {
-                    if b - a >= 3 && tokens[a + 1].is("as") {
-                        locals.push(tokens[a + 2].text.clone());
+            } else if tokens[j].is(src, "{") {
+                let Some(close) = matching(tokens, src, j, "{", "}") else { break };
+                for (a, b) in split_args(tokens, src, j + 1, close) {
+                    if b - a >= 3 && tokens[a + 1].is(src, "as") {
+                        locals.push(tokens[a + 2].text(src).into_owned());
                     } else if b - a >= 1 && tokens[a].kind == TokenKind::Ident {
-                        locals.push(tokens[a].text.clone());
+                        locals.push(tokens[a].text(src).into_owned());
                     }
                 }
                 j = close + 1;
                 continue;
-            } else if tokens[j].kind == TokenKind::Ident && !tokens[j].is("from") {
-                locals.push(tokens[j].text.clone());
+            } else if tokens[j].kind == TokenKind::Ident && !tokens[j].is(src, "from") {
+                locals.push(tokens[j].text(src).into_owned());
             }
             j += 1;
         }
@@ -298,6 +360,7 @@ fn parse_imports(tokens: &[Token]) -> Vec<Import> {
 fn object_member(
     tokens: &[Token],
     src: &str,
+    lines: &[usize],
     path: &str,
     origin: &str,
     name: String,
@@ -307,23 +370,23 @@ fn object_member(
     decorator_service: bool,
 ) -> Vec<Member> {
     let value = &tokens[value_start..value_end];
-    let has_function = value.iter().any(|t| t.is("function") || t.is("=>"));
+    let has_function = value.iter().any(|t| t.is(src, "function") || t.is(src, "=>"));
     let service_call = (value.len() >= 2
-        && matches!(value[0].text.as_str(), "service" | "inject")
-        && value[1].is("("))
+        && matches!(value[0].text(src).as_ref(), "service" | "inject")
+        && value[1].is(src, "("))
         || value
             .windows(4)
-            .any(|w| w[0].is("inject") && w[1].is("(") && w[2].is("service") && w[3].is("("));
+            .any(|w| w[0].is(src, "inject") && w[1].is(src, "(") && w[2].is(src, "service") && w[3].is(src, "("));
 
     if service_call || decorator_service {
-        let strings: Vec<&str> = value
+        let strings: Vec<Cow<'_, str>> = value
             .iter()
             .filter(|t| t.kind == TokenKind::Str)
-            .map(|t| t.text.as_str())
+            .map(|t| t.text(src))
             .collect();
         let service_name = match strings.as_slice() {
-            ["service", other, ..] => (*other).to_owned(),
-            [first, ..] => (*first).to_owned(),
+            [first, other, ..] if first == "service" => other.as_ref().to_owned(),
+            [first, ..] => first.as_ref().to_owned(),
             [] => name.clone(),
         };
         return vec![Member {
@@ -339,15 +402,15 @@ fn object_member(
 
     let mut out = Vec::new();
     let mut nested = Vec::new();
-    if value.len() >= 2 && value[0].is("{") {
-        if let Some(close) = matching(tokens, value_start, "{", "}") {
+    if value.len() >= 2 && value[0].is(src, "{") {
+        if let Some(close) = matching(tokens, src, value_start, "{", "}") {
             if close + 1 == value_end {
                 let sub_origin = if name == "actions" {
                     format!("{origin}.actions")
                 } else {
                     format!("{origin}.{name}")
                 };
-                nested = parse_members(tokens, src, path, &sub_origin, value_start + 1, close);
+                nested = parse_members(tokens, src, lines, path, &sub_origin, value_start + 1, close);
                 if name == "actions" {
                     for item in &nested {
                         out.push(Member { kind: MemberKind::Action, ..item.clone() });
@@ -357,7 +420,7 @@ fn object_member(
         }
     }
 
-    let computed = value.first().is_some_and(|t| t.is("computed"));
+    let computed = value.first().is_some_and(|t| t.is(src, "computed"));
     let kind = if has_function && !computed { MemberKind::Method } else { MemberKind::Property };
     out.push(Member {
         name,
@@ -372,13 +435,13 @@ fn object_member(
 }
 
 /// Parses top-level `key: value` entries of an object literal body `[start, end)`.
-fn parse_members(tokens: &[Token], src: &str, path: &str, origin: &str, start: usize, end: usize) -> Vec<Member> {
+fn parse_members(tokens: &[Token], src: &str, lines: &[usize], path: &str, origin: &str, start: usize, end: usize) -> Vec<Member> {
     let mut members = Vec::new();
-    for (a, b) in split_args(tokens, start, end) {
+    for (a, b) in split_args(tokens, src, start, end) {
         let mut k = a;
         let mut decorator_service = false;
-        while k < b && tokens[k].is("@") {
-            if k + 1 < b && tokens[k + 1].text.contains("service") {
+        while k < b && tokens[k].is(src, "@") {
+            if k + 1 < b && tokens[k + 1].text(src).contains("service") {
                 decorator_service = true;
             }
             k += 2;
@@ -388,37 +451,37 @@ fn parse_members(tokens: &[Token], src: &str, path: &str, origin: &str, start: u
         }
         let key_token = &tokens[k];
         let (name, range, value_start) = if key_token.kind == TokenKind::Ident || key_token.kind == TokenKind::Str {
-            if k + 1 < b && tokens[k + 1].is(":") {
-                (key_token.text.clone(), key_token.at(src), k + 2)
-            } else if k + 1 < b && tokens[k + 1].is("(") {
+            if k + 1 < b && tokens[k + 1].is(src, ":") {
+                (key_token.text(src).into_owned(), key_token.at(lines, src), k + 2)
+            } else if k + 1 < b && tokens[k + 1].is(src, "(") {
                 // Shorthand method `foo() { ... }`
-                (key_token.text.clone(), key_token.at(src), k + 1)
+                (key_token.text(src).into_owned(), key_token.at(lines, src), k + 1)
             } else {
                 // Shorthand property `foo,`
-                (key_token.text.clone(), key_token.at(src), b)
+                (key_token.text(src).into_owned(), key_token.at(lines, src), b)
             }
         } else {
             continue;
         };
-        members.extend(object_member(tokens, src, path, origin, name, range, value_start, b, decorator_service));
+        members.extend(object_member(tokens, src, lines, path, origin, name, range, value_start, b, decorator_service));
     }
     members
 }
 
 /// Parses class body entries (`@service api;`, `foo = …`, `bar() { … }`).
-fn parse_class_members(tokens: &[Token], src: &str, path: &str, origin: &str, start: usize, end: usize) -> Vec<Member> {
+fn parse_class_members(tokens: &[Token], src: &str, lines: &[usize], path: &str, origin: &str, start: usize, end: usize) -> Vec<Member> {
     let mut members = Vec::new();
     let mut i = start;
     while i < end {
         let mut decorator_service = false;
         let decorator_start = i;
-        while i < end && tokens[i].is("@") {
-            if i + 1 < end && tokens[i + 1].text.contains("service") {
+        while i < end && tokens[i].is(src, "@") {
+            if i + 1 < end && tokens[i + 1].text(src).contains("service") {
                 decorator_service = true;
             }
             i += 2;
-            while i < end && tokens[i].is("(") {
-                if let Some(close) = matching(tokens, i, "(", ")") {
+            while i < end && tokens[i].is(src, "(") {
+                if let Some(close) = matching(tokens, src, i, "(", ")") {
                     i = close + 1;
                 } else {
                     break;
@@ -431,16 +494,16 @@ fn parse_class_members(tokens: &[Token], src: &str, path: &str, origin: &str, st
             continue;
         }
         let key = &tokens[i];
-        let name = key.text.clone();
-        let range = key.at(src);
+        let name = key.text(src).into_owned();
+        let range = key.at(lines, src);
         i += 1;
 
-        if i < end && tokens[i].is("=") {
+        if i < end && tokens[i].is(src, "=") {
             i += 1;
             let value_start = i;
             let mut depth = 0i32;
             while i < end {
-                match tokens[i].text.as_str() {
+                match tokens[i].text(src).as_ref() {
                     "(" | "{" | "[" => depth += 1,
                     ")" | "}" | "]" => depth -= 1,
                     ";" if depth == 0 => break,
@@ -450,30 +513,30 @@ fn parse_class_members(tokens: &[Token], src: &str, path: &str, origin: &str, st
             }
             let value_end = i;
             members.extend(object_member(
-                tokens, src, path, origin, name, range, value_start, value_end, decorator_service,
+                tokens, src, lines, path, origin, name, range, value_start, value_end, decorator_service,
             ));
-            if i < end && tokens[i].is(";") {
+            if i < end && tokens[i].is(src, ";") {
                 i += 1;
             }
-        } else if i < end && tokens[i].is("(") {
-            if let Some(close) = matching(tokens, i, "(", ")") {
+        } else if i < end && tokens[i].is(src, "(") {
+            if let Some(close) = matching(tokens, src, i, "(", ")") {
                 i = close + 1;
-                if i < end && tokens[i].is("{") {
-                    if let Some(body_close) = matching(tokens, i, "{", "}") {
+                if i < end && tokens[i].is(src, "{") {
+                    if let Some(body_close) = matching(tokens, src, i, "{", "}") {
                         i = body_close + 1;
                     }
                 }
             }
-            for mut m in object_member(tokens, src, path, origin, name, range, i, i, decorator_service) {
+            for mut m in object_member(tokens, src, lines, path, origin, name, range, i, i, decorator_service) {
                 m.kind = MemberKind::Method;
                 members.push(m);
             }
         } else {
             // Field declaration without initializer (`@service api;` or `@service('mail') mailer;`)
             members.extend(object_member(
-                tokens, src, path, origin, name, range, decorator_start, entry_start, decorator_service,
+                tokens, src, lines, path, origin, name, range, decorator_start, entry_start, decorator_service,
             ));
-            if i < end && tokens[i].is(";") {
+            if i < end && tokens[i].is(src, ";") {
                 i += 1;
             }
         }
@@ -482,11 +545,11 @@ fn parse_class_members(tokens: &[Token], src: &str, path: &str, origin: &str, st
 }
 
 /// Expression chain before `.extend` / `.create`, e.g. `Component` or `Ember.Component`.
-fn call_label(tokens: &[Token], dot_index: usize) -> String {
+fn call_label(tokens: &[Token], src: &str, dot_index: usize) -> String {
     let mut parts = Vec::new();
     let mut j = dot_index;
-    while j >= 2 && tokens[j - 1].is(".") && tokens[j - 2].kind == TokenKind::Ident {
-        parts.push(tokens[j - 2].text.clone());
+    while j >= 2 && tokens[j - 1].is(src, ".") && tokens[j - 2].kind == TokenKind::Ident {
+        parts.push(tokens[j - 2].text(src).into_owned());
         j -= 2;
     }
     if parts.is_empty() {
@@ -499,43 +562,44 @@ fn call_label(tokens: &[Token], dot_index: usize) -> String {
 
 pub fn parse_model(path: &str, src: &str) -> DocumentModel {
     let tokens = tokenize(src);
-    let imports = parse_imports(&tokens);
+    let lines = line_starts(src);
+    let imports = parse_imports(&tokens, src);
     let mut bodies = Vec::new();
 
     for i in 0..tokens.len() {
-        let method = tokens[i].text.as_str();
-        if !matches!(method, "extend" | "create" | "reopen" | "reopenClass")
+        let method = tokens[i].text(src);
+        if !matches!(method.as_ref(), "extend" | "create" | "reopen" | "reopenClass")
             || tokens[i].kind != TokenKind::Ident
             || i + 1 >= tokens.len()
-            || !tokens[i + 1].is("(")
+            || !tokens[i + 1].is(src, "(")
         {
             continue;
         }
-        let Some(close) = matching(&tokens, i + 1, "(", ")") else { continue };
-        let label = if i >= 2 && tokens[i - 1].is(".") {
-            call_label(&tokens, i)
+        let Some(close) = matching(&tokens, src, i + 1, "(", ")") else { continue };
+        let label = if i >= 2 && tokens[i - 1].is(src, ".") {
+            Cow::Owned(call_label(&tokens, src, i))
         } else {
-            method.to_owned()
+            Cow::Borrowed(method.as_ref())
         };
         let mut mixins = Vec::new();
         let mut members = Vec::new();
         let mut body_span: Option<(usize, usize)> = None;
-        for (a, b) in split_args(&tokens, i + 2, close) {
-            if tokens[a].is("{") {
-                let Some(obj_close) = matching(&tokens, a, "{", "}") else { continue };
+        for (a, b) in split_args(&tokens, src, i + 2, close) {
+            if tokens[a].is(src, "{") {
+                let Some(obj_close) = matching(&tokens, src, a, "{", "}") else { continue };
                 if obj_close + 1 != b {
                     continue;
                 }
                 body_span = Some((tokens[a].raw_start, tokens[obj_close].raw_end));
-                members = parse_members(&tokens, src, path, &format!("{label}.{method}"), a + 1, obj_close);
+                members = parse_members(&tokens, src, &lines, path, &format!("{label}.{method}"), a + 1, obj_close);
             } else if b - a == 1 && tokens[a].kind == TokenKind::Ident {
-                mixins.push(tokens[a].text.clone());
+                mixins.push(tokens[a].text(src).into_owned());
             } else if tokens[a].kind == TokenKind::Ident
-                && tokens[a].text != "function"
-                && !tokens[a..b].iter().any(|t| t.is("(") || t.is("{") || t.is("="))
+                && tokens[a].text(src) != "function"
+                && !tokens[a..b].iter().any(|t| t.is(src, "(") || t.is(src, "{") || t.is(src, "="))
             {
                 // `Mixin` / `Another.Mixin` expression argument
-                mixins.push(tokens[a].text.clone());
+                mixins.push(tokens[a].text(src).into_owned());
             }
         }
         if let Some((start, end)) = body_span {
@@ -545,34 +609,34 @@ pub fn parse_model(path: &str, src: &str) -> DocumentModel {
 
     // Native classes: `export default class Demo extends Component { ... }`
     for i in 0..tokens.len() {
-        if !tokens[i].is("class") {
+        if !tokens[i].is(src, "class") {
             continue;
         }
         let mut j = i + 1;
         let class_name = if j < tokens.len() && tokens[j].kind == TokenKind::Ident {
-            let name = tokens[j].text.clone();
+            let name = tokens[j].text(src).into_owned();
             j += 1;
             name
         } else {
             "class".to_owned()
         };
-        if j < tokens.len() && tokens[j].is("extends") {
+        if j < tokens.len() && tokens[j].is(src, "extends") {
             j += 1;
             while j < tokens.len() && tokens[j].kind == TokenKind::Ident {
                 j += 1;
-                if j + 1 < tokens.len() && tokens[j].is(".") && tokens[j + 1].kind == TokenKind::Ident {
+                if j + 1 < tokens.len() && tokens[j].is(src, ".") && tokens[j + 1].kind == TokenKind::Ident {
                     j += 2;
                 } else {
                     break;
                 }
             }
         }
-        if j >= tokens.len() || !tokens[j].is("{") {
+        if j >= tokens.len() || !tokens[j].is(src, "{") {
             continue;
         }
-        let Some(close) = matching(&tokens, j, "{", "}") else { continue };
+        let Some(close) = matching(&tokens, src, j, "{", "}") else { continue };
         let label = format!("class {class_name}");
-        let members = parse_class_members(&tokens, src, path, &label, j + 1, close);
+        let members = parse_class_members(&tokens, src, &lines, path, &label, j + 1, close);
         bodies.push(ObjectBody {
             start: tokens[j].raw_start,
             end: tokens[close].raw_end,
@@ -584,20 +648,28 @@ pub fn parse_model(path: &str, src: &str) -> DocumentModel {
 
     // Associate `const MyMixin = Mixin.create({ ... })` with its body.
     for i in 0..tokens.len() {
-        if !matches!(tokens[i].text.as_str(), "const" | "let" | "var") || i + 2 >= tokens.len() {
+        if !matches!(tokens[i].text(src).as_ref(), "const" | "let" | "var") || i + 2 >= tokens.len() {
             continue;
         }
-        if tokens[i + 1].kind != TokenKind::Ident || !tokens[i + 2].is("=") {
+        if tokens[i + 1].kind != TokenKind::Ident || !tokens[i + 2].is(src, "=") {
             continue;
         }
-        let name = tokens[i + 1].text.clone();
+        let name = tokens[i + 1].text(src).into_owned();
         let after_eq = tokens[i + 2].raw_end;
         if let Some(body) = bodies.iter_mut().find(|b| b.decl_name.is_none() && b.start >= after_eq) {
             body.decl_name = Some(name);
         }
     }
 
-    DocumentModel { path: path.to_owned(), text: src.to_owned(), tokens, bodies, imports }
+    DocumentModel {
+        path: path.to_owned(),
+        text: src.to_owned(),
+        tokens,
+        bodies,
+        imports,
+        fingerprint: fingerprint(src),
+        line_starts: lines,
+    }
 }
 
 impl DocumentModel {
@@ -678,61 +750,62 @@ pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
     let ti = token_index_at(&doc.tokens, offset)?;
     let tokens = &doc.tokens;
     let src = &doc.text;
+    let lines = &doc.line_starts;
 
     // `this.actions.<name>` (caret anywhere on the expression)
     for name_idx in 4..tokens.len() {
         if tokens[name_idx].kind == TokenKind::Ident
-            && tokens[name_idx - 1].is(".")
-            && tokens[name_idx - 2].is("actions")
-            && tokens[name_idx - 3].is(".")
-            && tokens[name_idx - 4].is("this")
+            && tokens[name_idx - 1].is(src, ".")
+            && tokens[name_idx - 2].is(src, "actions")
+            && tokens[name_idx - 3].is(src, ".")
+            && tokens[name_idx - 4].is(src, "this")
             && (name_idx - 4..=name_idx).contains(&ti)
         {
-            return Some(ThisRef::new(tokens[name_idx].text.clone(), tokens[name_idx].at(src), ThisRefKind::Send));
+            return Some(ThisRef::new(tokens[name_idx].text(src).into_owned(), tokens[name_idx].at(lines, src), ThisRefKind::Send));
         }
     }
 
     // `this.get('key')`, `this.set('key', …)`, `this.send('action')`
     for method_idx in 4..tokens.len().saturating_sub(2) {
         if tokens[method_idx].kind != TokenKind::Ident
-            || !tokens[method_idx - 1].is(".")
-            || !tokens[method_idx - 2].is("this")
-            || !tokens[method_idx + 1].is("(")
+            || !tokens[method_idx - 1].is(src, ".")
+            || !tokens[method_idx - 2].is(src, "this")
+            || !tokens[method_idx + 1].is(src, "(")
             || tokens[method_idx + 2].kind != TokenKind::Str
         {
             continue;
         }
-        let method = tokens[method_idx].text.as_str();
-        let kind = if GET_METHODS.contains(&method) {
+        let method = tokens[method_idx].text(src);
+        let kind = if GET_METHODS.contains(&method.as_ref()) {
             ThisRefKind::Get
-        } else if SET_METHODS.contains(&method) {
+        } else if SET_METHODS.contains(&method.as_ref()) {
             ThisRefKind::Set
-        } else if SEND_METHODS.contains(&method) {
+        } else if SEND_METHODS.contains(&method.as_ref()) {
             ThisRefKind::Send
         } else {
             continue;
         };
         let str_idx = method_idx + 2;
         if (method_idx - 2..=str_idx).contains(&ti) {
-            return Some(ThisRef::new(tokens[str_idx].text.clone(), tokens[str_idx].at(src), kind));
+            return Some(ThisRef::new(tokens[str_idx].text(src).into_owned(), tokens[str_idx].at(lines, src), kind));
         }
         // `this.get('api').fetchUser()` — caret on the chained member or after the dot.
-        if GET_METHODS.contains(&method)
+        if GET_METHODS.contains(&method.as_ref())
             && str_idx + 3 < tokens.len()
-            && tokens[str_idx + 1].is(")")
-            && tokens[str_idx + 2].is(".")
+            && tokens[str_idx + 1].is(src, ")")
+            && tokens[str_idx + 2].is(src, ".")
             && tokens[str_idx + 3].kind == TokenKind::Ident
         {
             let dot_idx = str_idx + 2;
             let member_idx = str_idx + 3;
-            let base = tokens[str_idx].text.clone();
+            let base = tokens[str_idx].text(src).into_owned();
             if ti == dot_idx && offset >= tokens[dot_idx].raw_start {
                 let pos = text::position(src, tokens[dot_idx].raw_end);
                 return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member).with_receiver(base));
             }
             if ti == member_idx {
                 return Some(
-                    ThisRef::new(tokens[member_idx].text.clone(), tokens[member_idx].at(src), ThisRefKind::Member)
+                    ThisRef::new(tokens[member_idx].text(src).into_owned(), tokens[member_idx].at(lines, src), ThisRefKind::Member)
                         .with_receiver(base),
                 );
             }
@@ -742,35 +815,35 @@ pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
     // `get(this, 'key')` / `set(this, 'key', …)` and `get(this, 'api').fetchUser()`
     for fn_idx in 0..tokens.len().saturating_sub(4) {
         if tokens[fn_idx].kind != TokenKind::Ident
-            || !matches!(tokens[fn_idx].text.as_str(), "get" | "set")
-            || !tokens[fn_idx + 1].is("(")
-            || !tokens[fn_idx + 2].is("this")
-            || !tokens[fn_idx + 3].is(",")
+            || !matches!(tokens[fn_idx].text(src).as_ref(), "get" | "set")
+            || !tokens[fn_idx + 1].is(src, "(")
+            || !tokens[fn_idx + 2].is(src, "this")
+            || !tokens[fn_idx + 3].is(src, ",")
             || tokens[fn_idx + 4].kind != TokenKind::Str
         {
             continue;
         }
         let str_idx = fn_idx + 4;
         if (fn_idx..=str_idx).contains(&ti) {
-            let kind = if tokens[fn_idx].is("get") { ThisRefKind::Get } else { ThisRefKind::Set };
-            return Some(ThisRef::new(tokens[str_idx].text.clone(), tokens[str_idx].at(src), kind));
+            let kind = if tokens[fn_idx].is(src, "get") { ThisRefKind::Get } else { ThisRefKind::Set };
+            return Some(ThisRef::new(tokens[str_idx].text(src).into_owned(), tokens[str_idx].at(lines, src), kind));
         }
-        if tokens[fn_idx].is("get")
+        if tokens[fn_idx].is(src, "get")
             && str_idx + 3 < tokens.len()
-            && tokens[str_idx + 1].is(")")
-            && tokens[str_idx + 2].is(".")
+            && tokens[str_idx + 1].is(src, ")")
+            && tokens[str_idx + 2].is(src, ".")
             && tokens[str_idx + 3].kind == TokenKind::Ident
         {
             let dot_idx = str_idx + 2;
             let member_idx = str_idx + 3;
-            let base = tokens[str_idx].text.clone();
+            let base = tokens[str_idx].text(src).into_owned();
             if ti == dot_idx && offset >= tokens[dot_idx].raw_start {
                 let pos = text::position(src, tokens[dot_idx].raw_end);
                 return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member).with_receiver(base));
             }
             if ti == member_idx {
                 return Some(
-                    ThisRef::new(tokens[member_idx].text.clone(), tokens[member_idx].at(src), ThisRefKind::Member)
+                    ThisRef::new(tokens[member_idx].text(src).into_owned(), tokens[member_idx].at(lines, src), ThisRefKind::Member)
                         .with_receiver(base),
                 );
             }
@@ -780,23 +853,23 @@ pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
     // `this.<field>.<member>` — caret on the chained member or right after `this.<field>.`
     for field_idx in 2..tokens.len().saturating_sub(2) {
         if tokens[field_idx].kind != TokenKind::Ident
-            || !tokens[field_idx - 1].is(".")
-            || !tokens[field_idx - 2].is("this")
-            || !tokens[field_idx + 1].is(".")
+            || !tokens[field_idx - 1].is(src, ".")
+            || !tokens[field_idx - 2].is(src, "this")
+            || !tokens[field_idx + 1].is(src, ".")
             || tokens[field_idx + 2].kind != TokenKind::Ident
         {
             continue;
         }
         let dot_idx = field_idx + 1;
         let member_idx = field_idx + 2;
-        let base = tokens[field_idx].text.clone();
+        let base = tokens[field_idx].text(src).into_owned();
         if ti == dot_idx && offset >= tokens[dot_idx].raw_start {
             let pos = text::position(src, tokens[dot_idx].raw_end);
             return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member).with_receiver(base));
         }
         if ti == member_idx {
             return Some(
-                ThisRef::new(tokens[member_idx].text.clone(), tokens[member_idx].at(src), ThisRefKind::Member)
+                ThisRef::new(tokens[member_idx].text(src).into_owned(), tokens[member_idx].at(lines, src), ThisRefKind::Member)
                     .with_receiver(base),
             );
         }
@@ -805,16 +878,16 @@ pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
     // `this.<name>` (caret anywhere on the expression, also partial names for completion)
     for name_idx in 2..tokens.len() {
         if tokens[name_idx].kind == TokenKind::Ident
-            && tokens[name_idx - 1].is(".")
-            && tokens[name_idx - 2].is("this")
+            && tokens[name_idx - 1].is(src, ".")
+            && tokens[name_idx - 2].is(src, "this")
             && (name_idx - 2..=name_idx).contains(&ti)
         {
-            return Some(ThisRef::new(tokens[name_idx].text.clone(), tokens[name_idx].at(src), ThisRefKind::Member));
+            return Some(ThisRef::new(tokens[name_idx].text(src).into_owned(), tokens[name_idx].at(lines, src), ThisRefKind::Member));
         }
     }
 
     // Completion right after `this.`
-    if ti >= 1 && tokens[ti].is(".") && tokens[ti - 1].is("this") && offset >= tokens[ti].raw_start {
+    if ti >= 1 && tokens[ti].is(src, ".") && tokens[ti - 1].is(src, "this") && offset >= tokens[ti].raw_start {
         let pos = text::position(src, tokens[ti].raw_end);
         return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member));
     }
@@ -826,8 +899,24 @@ pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
 pub trait ProjectAccess {
     /// Absolute path -> file text, when available.
     fn read_file(&self, path: &str) -> Option<String>;
+    /// Parsed document model, cached by the host when available.
+    fn model(&self, path: &str) -> Option<Rc<DocumentModel>> {
+        let text = self.read_file(path)?;
+        Some(Rc::new(parse_model(path, &text)))
+    }
+    /// Expanded members of an object body (following mixins), cached by the host when available.
+    fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member>;
     /// Absolute path of the service file for `name`, e.g. `app/services/api.js`.
     fn find_service(&self, name: &str) -> Option<String>;
+}
+
+pub fn default_body_members(
+    doc: &DocumentModel,
+    body: &ObjectBody,
+    project: &dyn ProjectAccess,
+    root: &str,
+) -> Vec<Member> {
+    collect_members(doc, body, project, root, &mut HashSet::new(), 0)
 }
 
 pub struct EmptyProject;
@@ -835,6 +924,9 @@ pub struct EmptyProject;
 impl ProjectAccess for EmptyProject {
     fn read_file(&self, _: &str) -> Option<String> {
         None
+    }
+    fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member> {
+        default_body_members(doc, body, self, root)
     }
     fn find_service(&self, _: &str) -> Option<String> {
         None
@@ -900,7 +992,7 @@ pub fn dashify(name: &str) -> String {
     out
 }
 
-fn collect_members(
+pub fn collect_members(
     doc: &DocumentModel,
     body: &ObjectBody,
     project: &dyn ProjectAccess,
@@ -930,8 +1022,7 @@ fn collect_members(
             if !visited.insert(file.clone()) {
                 continue;
             }
-            let Some(text) = project.read_file(&file) else { continue };
-            let other = parse_model(&file, &text);
+            let Some(other) = project.model(&file) else { continue };
             for other_body in &other.bodies {
                 for mut m in collect_members(&other, other_body, project, root, visited, depth + 1) {
                     m.origin = name.clone();
@@ -945,23 +1036,22 @@ fn collect_members(
 }
 
 /// Loads a service's document, following `export { default } from '…'` re-exports.
-fn load_service_model(path: &str, project: &dyn ProjectAccess, root: &str) -> Option<(String, DocumentModel)> {
+fn load_service_model(path: &str, project: &dyn ProjectAccess, root: &str) -> Option<(String, Rc<DocumentModel>)> {
     let mut current = path.to_owned();
     let mut visited = HashSet::new();
     for _ in 0..3 {
         if !visited.insert(current.clone()) {
             return None;
         }
-        let text = project.read_file(&current)?;
-        let model = parse_model(&current, &text);
+        let model = project.model(&current)?;
+        let src = &model.text;
         if model.bodies.first().is_some() {
             let rel = current.trim_start_matches(root).trim_start_matches('/').to_owned();
             return Some((rel, model));
         }
-        let tokens = tokenize(&text);
-        let spec = tokens.windows(2).find(|w| {
-            w[0].kind != TokenKind::Str && w[0].text == "from" && w[1].kind == TokenKind::Str
-        }).map(|w| w[1].text.clone())?;
+        let spec = model.tokens.windows(2).find(|w| {
+            w[0].kind != TokenKind::Str && w[0].text(src) == "from" && w[1].kind == TokenKind::Str
+        }).map(|w| w[1].text(src).into_owned())?;
         current = resolve_import_candidates(&current, &spec, root)
             .into_iter()
             .find(|c| c != &current && project.read_file(c).is_some())?;
@@ -979,7 +1069,7 @@ fn service_members(
     let path = project.find_service(&dashify(service_name))?;
     let (rel, service) = load_service_model(&path, project, root)?;
     let service_body = service.bodies.first()?;
-    let members = collect_members(&service, service_body, project, root, &mut HashSet::new(), 0);
+    let members = project.body_members(&service, service_body, root);
     Some((rel, members))
 }
 
@@ -991,7 +1081,7 @@ fn receiver_members(
     project: &dyn ProjectAccess,
     root: &str,
 ) -> Option<(String, Vec<Member>)> {
-    let current = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
+    let current = project.body_members(doc, body, root);
     let injection = current.iter().find(|m| m.name == receiver && m.kind == MemberKind::Service)?;
     service_members(injection, project, root)
 }
@@ -1032,7 +1122,7 @@ pub fn resolve_in_body(
     project: &dyn ProjectAccess,
     root: &str,
 ) -> Option<Resolved> {
-    let members = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
+    let members = project.body_members(doc, body, root);
 
     // Chain of segments: `this.get('translations.locale')` -> ["translations", "locale"],
     // `this.api.fetchUser()` -> ["api", "fetchUser"].
@@ -1147,7 +1237,7 @@ pub fn this_members_in_body(
         }
         Some(r) if r.key.contains('.') => {
             let (base, _) = r.key.split_once('.').unwrap();
-            let current = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
+            let current = project.body_members(doc, body, root);
             current
                 .iter()
                 .find(|m| m.name == base)
@@ -1160,7 +1250,7 @@ pub fn this_members_in_body(
                 })
                 .unwrap_or_default()
         }
-        _ => collect_members(doc, body, project, root, &mut HashSet::new(), 0),
+        _ => project.body_members(doc, body, root),
     };
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out.dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
@@ -1175,48 +1265,48 @@ const TEMPLATE_KEYWORDS: &[&str] = &[
     "null", "undefined", "log", "debugger", "concat", "on", "t", "intl",
 ];
 
-fn template_action_ref(tokens: &[Token], src: &str, ti: usize) -> Option<ThisRef> {
-    if ti >= 1 && tokens[ti].kind == TokenKind::Str && tokens[ti - 1].is("action") {
-        return Some(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Send));
+fn template_action_ref(tokens: &[Token], src: &str, lines: &[usize], ti: usize) -> Option<ThisRef> {
+    if ti >= 1 && tokens[ti].kind == TokenKind::Str && tokens[ti - 1].is(src, "action") {
+        return Some(ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), ThisRefKind::Send));
     }
-    if tokens[ti].is("action") && ti + 1 < tokens.len() && tokens[ti + 1].kind == TokenKind::Str {
-        return Some(ThisRef::new(tokens[ti + 1].text.clone(), tokens[ti + 1].at(src), ThisRefKind::Send));
+    if tokens[ti].is(src, "action") && ti + 1 < tokens.len() && tokens[ti + 1].kind == TokenKind::Str {
+        return Some(ThisRef::new(tokens[ti + 1].text(src).into_owned(), tokens[ti + 1].at(lines, src), ThisRefKind::Send));
     }
     // `{{t "demo.heading"}}` / `{{intl "demo.heading"}}`
-    if ti >= 1 && tokens[ti].kind == TokenKind::Str && matches!(tokens[ti - 1].text.as_str(), "t" | "intl") {
-        return Some(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Translation));
+    if ti >= 1 && tokens[ti].kind == TokenKind::Str && matches!(tokens[ti - 1].text(src).as_ref(), "t" | "intl") {
+        return Some(ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), ThisRefKind::Translation));
     }
-    if matches!(tokens[ti].text.as_str(), "t" | "intl")
+    if matches!(tokens[ti].text(src).as_ref(), "t" | "intl")
         && ti + 1 < tokens.len()
         && tokens[ti + 1].kind == TokenKind::Str
     {
-        return Some(ThisRef::new(tokens[ti + 1].text.clone(), tokens[ti + 1].at(src), ThisRefKind::Translation));
+        return Some(ThisRef::new(tokens[ti + 1].text(src).into_owned(), tokens[ti + 1].at(lines, src), ThisRefKind::Translation));
     }
     None
 }
 
-fn template_bare_ref(tokens: &[Token], src: &str, ti: usize, at_member: bool) -> Option<ThisRef> {
+fn template_bare_ref(tokens: &[Token], src: &str, lines: &[usize], ti: usize, at_member: bool) -> Option<ThisRef> {
     if tokens[ti].kind != TokenKind::Ident
-        || tokens[ti].text == "this"
-        || TEMPLATE_KEYWORDS.contains(&tokens[ti].text.as_str())
+        || tokens[ti].text(src) == "this"
+        || TEMPLATE_KEYWORDS.contains(&tokens[ti].text(src).as_ref())
         || ti == 0
-        || tokens[ti - 1].is(".")
-        || tokens[ti - 1].is("<")
-        || tokens[ti - 1].is("/")
-        || tokens.get(ti + 1).is_some_and(|t| t.is("(") || t.is("="))
+        || tokens[ti - 1].is(src, ".")
+        || tokens[ti - 1].is(src, "<")
+        || tokens[ti - 1].is(src, "/")
+        || tokens.get(ti + 1).is_some_and(|t| t.is(src, "(") || t.is(src, "="))
     {
         return None;
     }
-    let base = tokens[ti].text.clone();
+    let base = tokens[ti].text(src).into_owned();
     if at_member
         && ti + 2 < tokens.len()
-        && tokens[ti + 1].is(".")
+        && tokens[ti + 1].is(src, ".")
         && tokens[ti + 2].kind == TokenKind::Ident
     {
-        let member = tokens[ti + 2].text.clone();
-        return Some(ThisRef::new(format!("{base}.{member}"), tokens[ti + 2].at(src), ThisRefKind::Member));
+        let member = tokens[ti + 2].text(src).into_owned();
+        return Some(ThisRef::new(format!("{base}.{member}"), tokens[ti + 2].at(lines, src), ThisRefKind::Member));
     }
-    Some(ThisRef::new(base, tokens[ti].at(src), ThisRefKind::Member))
+    Some(ThisRef::new(base, tokens[ti].at(lines, src), ThisRefKind::Member))
 }
 
 /// Detects `this.foo` / `get this "foo"` / `{{action 'foo'}}` / bare `settings.locale` in a template.
@@ -1225,26 +1315,27 @@ pub fn template_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
     let ti = token_index_at(&doc.tokens, offset)?;
     let tokens = &doc.tokens;
     let src = &doc.text;
+    let lines = &doc.line_starts;
 
-    if let Some(r) = template_action_ref(tokens, src, ti) {
+    if let Some(r) = template_action_ref(tokens, src, lines, ti) {
         return Some(r);
     }
 
     // `{{get this "foo"}}` / `{{get this.api "foo"}}`
     if tokens[ti].kind == TokenKind::Str && ti >= 2 {
-        let base = tokens[ti].text.clone();
-        if tokens[ti - 1].is("this") {
-            return Some(ThisRef::new(base, tokens[ti].at(src), ThisRefKind::Get));
+        let base = tokens[ti].text(src).into_owned();
+        if tokens[ti - 1].is(src, "this") {
+            return Some(ThisRef::new(base, tokens[ti].at(lines, src), ThisRefKind::Get));
         }
         if ti >= 4
-            && tokens[ti - 1].is(".")
+            && tokens[ti - 1].is(src, ".")
             && tokens[ti - 2].kind == TokenKind::Ident
-            && tokens[ti - 3].is(".")
-            && tokens[ti - 4].is("this")
+            && tokens[ti - 3].is(src, ".")
+            && tokens[ti - 4].is(src, "this")
         {
             return Some(
-                ThisRef::new(base, tokens[ti].at(src), ThisRefKind::Get)
-                    .with_receiver(tokens[ti - 2].text.clone()),
+                ThisRef::new(base, tokens[ti].at(lines, src), ThisRefKind::Get)
+                    .with_receiver(tokens[ti - 2].text(src).into_owned()),
             );
         }
     }
@@ -1252,27 +1343,27 @@ pub fn template_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
     // `this.<name>` (also completion right after `this.`)
     for name_idx in 2..tokens.len() {
         if tokens[name_idx].kind == TokenKind::Ident
-            && tokens[name_idx - 1].is(".")
-            && tokens[name_idx - 2].is("this")
+            && tokens[name_idx - 1].is(src, ".")
+            && tokens[name_idx - 2].is(src, "this")
             && (name_idx - 2..=name_idx).contains(&ti)
         {
-            return Some(ThisRef::new(tokens[name_idx].text.clone(), tokens[name_idx].at(src), ThisRefKind::Member));
+            return Some(ThisRef::new(tokens[name_idx].text(src).into_owned(), tokens[name_idx].at(lines, src), ThisRefKind::Member));
         }
     }
-    if ti >= 1 && tokens[ti].is(".") && tokens[ti - 1].is("this") && offset >= tokens[ti].raw_start {
+    if ti >= 1 && tokens[ti].is(src, ".") && tokens[ti - 1].is(src, "this") && offset >= tokens[ti].raw_start {
         let pos = text::position(src, tokens[ti].raw_end);
         return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member));
     }
     // Bare property paths: `settings.locale`, `{{action 'handleClick'}}` handled above.
     if ti >= 2
-        && tokens[ti - 1].is(".")
+        && tokens[ti - 1].is(src, ".")
         && tokens[ti - 2].kind == TokenKind::Ident
     {
-        if let Some(r) = template_bare_ref(tokens, src, ti - 2, true) {
+        if let Some(r) = template_bare_ref(tokens, src, lines, ti - 2, true) {
             return Some(r);
         }
     }
-    template_bare_ref(tokens, src, ti, false)
+    template_bare_ref(tokens, src, lines, ti, false)
 }
 
 /// Project-relative path derived from an absolute path (no host calls needed).
@@ -1322,77 +1413,78 @@ fn template_scope(path: &str) -> Option<String> {
 pub fn index_this_refs(doc: &DocumentModel) -> Vec<ThisRef> {
     let tokens = &doc.tokens;
     let src = &doc.text;
+    let lines = &doc.line_starts;
     let mut out = Vec::new();
     for ti in 0..tokens.len() {
         // `this.actions.<name>`
         if ti >= 4
             && tokens[ti].kind == TokenKind::Ident
-            && tokens[ti - 1].is(".")
-            && tokens[ti - 2].is("actions")
-            && tokens[ti - 3].is(".")
-            && tokens[ti - 4].is("this")
+            && tokens[ti - 1].is(src, ".")
+            && tokens[ti - 2].is(src, "actions")
+            && tokens[ti - 3].is(src, ".")
+            && tokens[ti - 4].is(src, "this")
         {
-            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Send));
+            out.push(ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), ThisRefKind::Send));
             continue;
         }
         // `this.<method>('key')`
         if ti >= 4
             && tokens[ti].kind == TokenKind::Str
-            && tokens[ti - 1].is("(")
+            && tokens[ti - 1].is(src, "(")
             && tokens[ti - 2].kind == TokenKind::Ident
-            && tokens[ti - 3].is(".")
-            && tokens[ti - 4].is("this")
+            && tokens[ti - 3].is(src, ".")
+            && tokens[ti - 4].is(src, "this")
         {
-            let method = tokens[ti - 2].text.as_str();
-            let kind = if GET_METHODS.contains(&method) {
+            let method = tokens[ti - 2].text(src);
+            let kind = if GET_METHODS.contains(&method.as_ref()) {
                 ThisRefKind::Get
-            } else if SET_METHODS.contains(&method) {
+            } else if SET_METHODS.contains(&method.as_ref()) {
                 ThisRefKind::Set
-            } else if SEND_METHODS.contains(&method) {
+            } else if SEND_METHODS.contains(&method.as_ref()) {
                 ThisRefKind::Send
             } else {
                 continue;
             };
-            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), kind));
+            out.push(ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), kind));
             continue;
         }
         // `get(this, 'key')` / `set(this, 'key', …)`
         if ti >= 4
             && tokens[ti].kind == TokenKind::Str
-            && tokens[ti - 1].is(",")
-            && tokens[ti - 2].is("this")
-            && tokens[ti - 3].is("(")
+            && tokens[ti - 1].is(src, ",")
+            && tokens[ti - 2].is(src, "this")
+            && tokens[ti - 3].is(src, "(")
             && tokens[ti - 4].kind == TokenKind::Ident
-            && matches!(tokens[ti - 4].text.as_str(), "get" | "set")
+            && matches!(tokens[ti - 4].text(src).as_ref(), "get" | "set")
         {
-            let kind = if tokens[ti - 4].is("get") { ThisRefKind::Get } else { ThisRefKind::Set };
-            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), kind));
+            let kind = if tokens[ti - 4].is(src, "get") { ThisRefKind::Get } else { ThisRefKind::Set };
+            out.push(ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), kind));
             continue;
         }
         // `this.get('api').fetchUser()` / `get(this, 'api').fetchUser()`
         if ti >= 2
             && tokens[ti].kind == TokenKind::Ident
-            && tokens[ti - 1].is(".")
+            && tokens[ti - 1].is(src, ".")
             && tokens[ti - 2].kind == TokenKind::Str
         {
             let str_idx = ti - 2;
             let chained = (str_idx >= 5
-                && tokens[str_idx + 1].is(")")
-                && tokens[str_idx - 1].is("(")
+                && tokens[str_idx + 1].is(src, ")")
+                && tokens[str_idx - 1].is(src, "(")
                 && tokens[str_idx - 2].kind == TokenKind::Ident
-                && tokens[str_idx - 3].is(".")
-                && tokens[str_idx - 4].is("this")
-                && GET_METHODS.contains(&tokens[str_idx - 2].text.as_str()))
+                && tokens[str_idx - 3].is(src, ".")
+                && tokens[str_idx - 4].is(src, "this")
+                && GET_METHODS.contains(&tokens[str_idx - 2].text(src).as_ref()))
                 || (str_idx >= 4
-                    && tokens[str_idx + 1].is(")")
-                    && tokens[str_idx - 1].is(",")
-                    && tokens[str_idx - 2].is("this")
-                    && tokens[str_idx - 3].is("(")
-                    && tokens[str_idx - 4].is("get"));
+                    && tokens[str_idx + 1].is(src, ")")
+                    && tokens[str_idx - 1].is(src, ",")
+                    && tokens[str_idx - 2].is(src, "this")
+                    && tokens[str_idx - 3].is(src, "(")
+                    && tokens[str_idx - 4].is(src, "get"));
             if chained {
                 out.push(
-                    ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member)
-                        .with_receiver(tokens[str_idx].text.clone()),
+                    ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), ThisRefKind::Member)
+                        .with_receiver(tokens[str_idx].text(src).into_owned()),
                 );
                 continue;
             }
@@ -1400,24 +1492,24 @@ pub fn index_this_refs(doc: &DocumentModel) -> Vec<ThisRef> {
         // `this.<field>.<member>`
         if ti >= 4
             && tokens[ti].kind == TokenKind::Ident
-            && tokens[ti - 1].is(".")
+            && tokens[ti - 1].is(src, ".")
             && tokens[ti - 2].kind == TokenKind::Ident
-            && tokens[ti - 3].is(".")
-            && tokens[ti - 4].is("this")
+            && tokens[ti - 3].is(src, ".")
+            && tokens[ti - 4].is(src, "this")
         {
             out.push(
-                ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member)
-                    .with_receiver(tokens[ti - 2].text.clone()),
+                ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), ThisRefKind::Member)
+                    .with_receiver(tokens[ti - 2].text(src).into_owned()),
             );
             continue;
         }
         // `this.<name>`
         if ti >= 2
             && tokens[ti].kind == TokenKind::Ident
-            && tokens[ti - 1].is(".")
-            && tokens[ti - 2].is("this")
+            && tokens[ti - 1].is(src, ".")
+            && tokens[ti - 2].is(src, "this")
         {
-            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member));
+            out.push(ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), ThisRefKind::Member));
         }
     }
     out
@@ -1427,56 +1519,57 @@ pub fn index_this_refs(doc: &DocumentModel) -> Vec<ThisRef> {
 pub fn template_refs(doc: &DocumentModel) -> Vec<ThisRef> {
     let tokens = &doc.tokens;
     let src = &doc.text;
+    let lines = &doc.line_starts;
     let mut out = Vec::new();
     for ti in 0..tokens.len() {
-        if let Some(r) = template_action_ref(tokens, src, ti) {
+        if let Some(r) = template_action_ref(tokens, src, lines, ti) {
             out.push(r);
         }
         if tokens[ti].kind == TokenKind::Str && ti >= 2 {
-            let base = tokens[ti].text.clone();
-            if tokens[ti - 1].is("this") {
-                out.push(ThisRef::new(base, tokens[ti].at(src), ThisRefKind::Get));
+            let base = tokens[ti].text(src).into_owned();
+            if tokens[ti - 1].is(src, "this") {
+                out.push(ThisRef::new(base, tokens[ti].at(lines, src), ThisRefKind::Get));
                 continue;
             }
             if ti >= 4
-                && tokens[ti - 1].is(".")
+                && tokens[ti - 1].is(src, ".")
                 && tokens[ti - 2].kind == TokenKind::Ident
-                && tokens[ti - 3].is(".")
-                && tokens[ti - 4].is("this")
+                && tokens[ti - 3].is(src, ".")
+                && tokens[ti - 4].is(src, "this")
             {
                 out.push(
-                    ThisRef::new(base, tokens[ti].at(src), ThisRefKind::Get)
-                        .with_receiver(tokens[ti - 2].text.clone()),
+                    ThisRef::new(base, tokens[ti].at(lines, src), ThisRefKind::Get)
+                        .with_receiver(tokens[ti - 2].text(src).into_owned()),
                 );
                 continue;
             }
         }
         if ti >= 4
             && tokens[ti].kind == TokenKind::Ident
-            && tokens[ti - 1].is(".")
+            && tokens[ti - 1].is(src, ".")
             && tokens[ti - 2].kind == TokenKind::Ident
-            && tokens[ti - 3].is(".")
-            && tokens[ti - 4].is("this")
+            && tokens[ti - 3].is(src, ".")
+            && tokens[ti - 4].is(src, "this")
         {
             out.push(
-                ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member)
-                    .with_receiver(tokens[ti - 2].text.clone()),
+                ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), ThisRefKind::Member)
+                    .with_receiver(tokens[ti - 2].text(src).into_owned()),
             );
             continue;
         }
         if ti >= 2
             && tokens[ti].kind == TokenKind::Ident
-            && tokens[ti - 1].is(".")
-            && tokens[ti - 2].is("this")
+            && tokens[ti - 1].is(src, ".")
+            && tokens[ti - 2].is(src, "this")
         {
-            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member));
+            out.push(ThisRef::new(tokens[ti].text(src).into_owned(), tokens[ti].at(lines, src), ThisRefKind::Member));
         }
-        if ti >= 2 && tokens[ti - 1].is(".") && tokens[ti - 2].kind == TokenKind::Ident {
-            if let Some(r) = template_bare_ref(tokens, src, ti - 2, true) {
+        if ti >= 2 && tokens[ti - 1].is(src, ".") && tokens[ti - 2].kind == TokenKind::Ident {
+            if let Some(r) = template_bare_ref(tokens, src, lines, ti - 2, true) {
                 out.push(r);
             }
         }
-        if let Some(r) = template_bare_ref(tokens, src, ti, false) {
+        if let Some(r) = template_bare_ref(tokens, src, lines, ti, false) {
             out.push(r);
         }
     }
@@ -1509,23 +1602,43 @@ fn parse_yaml_key(line: &str) -> Option<String> {
 /// Extracts dotted translation keys and the exact range of the final key segment.
 pub fn translation_keys(path: &str, text: &str) -> Vec<(String, Range)> {
     let mut out = Vec::new();
+    let starts = line_starts(text);
     if path.ends_with(".json") {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
             let mut keys = Vec::new();
             collect_json_keys("", &value, &mut keys);
+            // Single pass over lines to locate the first occurrence of each quoted key.
+            let mut quoted: HashMap<&str, (u32, usize)> = HashMap::new();
+            for (line_no, &line_start) in starts.iter().enumerate() {
+                let line_end = starts.get(line_no + 1).copied().unwrap_or(text.len());
+                let line = text[line_start..line_end].trim_end_matches('\r');
+                let bytes = line.as_bytes();
+                let mut k = 0;
+                while k < bytes.len() {
+                    if bytes[k] != b'"' {
+                        k += 1;
+                        continue;
+                    }
+                    let begin = k + 1;
+                    let mut end = begin;
+                    while end < bytes.len() && bytes[end] != b'"' {
+                        if bytes[end] == b'\\' {
+                            end += 1;
+                        }
+                        end += 1;
+                    }
+                    if end < bytes.len() {
+                        quoted.entry(&line[begin..end]).or_insert((line_no as u32, line_start + begin));
+                    }
+                    k = end + 1;
+                }
+            }
             for key in keys {
                 let leaf = key.rsplit('.').next().unwrap_or("");
-                let needle = format!("\"{leaf}\"");
-                let range = text
-                    .lines()
-                    .enumerate()
-                    .find_map(|(line_no, line)| {
-                        let at = line.find(&needle)?;
-                        let offset = text.lines().take(line_no).map(|l| l.len() + 1).sum::<usize>() + at + 1;
-                        Some(Range::new(
-                            text::position(text, offset),
-                            text::position(text, offset + leaf.len()),
-                        ))
+                let range = quoted
+                    .get(leaf)
+                    .map(|&(line_no, offset)| {
+                        range_on_line(line_no, starts[line_no as usize], text, offset, leaf.len())
                     })
                     .unwrap_or_default();
                 out.push((key, range));
@@ -1534,7 +1647,9 @@ pub fn translation_keys(path: &str, text: &str) -> Vec<(String, Range)> {
         return out;
     }
     let mut stack: Vec<(usize, String)> = Vec::new();
-    for (line_no, line) in text.lines().enumerate() {
+    for (line_no, &line_start) in starts.iter().enumerate() {
+        let line_end = starts.get(line_no + 1).copied().unwrap_or(text.len());
+        let line = text[line_start..line_end].trim_end_matches('\r');
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
             continue;
@@ -1546,8 +1661,7 @@ pub fn translation_keys(path: &str, text: &str) -> Vec<(String, Range)> {
         }
         stack.push((indent, key.clone()));
         let full = stack.iter().map(|(_, k)| k.as_str()).collect::<Vec<_>>().join(".");
-        let start = text.lines().take(line_no).map(|l| l.len() + 1).sum::<usize>() + indent;
-        let range = Range::new(text::position(text, start), text::position(text, start + key.len()));
+        let range = range_on_line(line_no as u32, line_start, text, line_start + indent, key.len());
         out.push((full, range));
     }
     out
@@ -1559,6 +1673,8 @@ pub fn css_classes(path: &str, text: &str) -> Vec<(String, Range)> {
         return Vec::new();
     }
     let mut out = Vec::new();
+    let starts = line_starts(text);
+    let mut line_idx = 0usize;
     let bytes = text.as_bytes();
     let mut i = 0;
     let mut in_comment = false;
@@ -1608,9 +1724,12 @@ pub fn css_classes(path: &str, text: &str) -> Vec<(String, Range)> {
             }
             if end > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
                 let name = &text[start..end];
+                while line_idx + 1 < starts.len() && starts[line_idx + 1] <= start {
+                    line_idx += 1;
+                }
                 out.push((
                     name.to_owned(),
-                    Range::new(text::position(text, start), text::position(text, end)),
+                    range_on_line(line_idx as u32, starts[line_idx], text, start, end - start),
                 ));
                 i = end;
                 continue;
@@ -1627,17 +1746,17 @@ pub fn template_class_refs(doc: &DocumentModel) -> Vec<(String, Range)> {
     let src = &doc.text;
     let mut out = Vec::new();
     for i in 0..tokens.len() {
-        if tokens[i].kind != TokenKind::Ident || tokens[i].text != "class" {
+        if tokens[i].kind != TokenKind::Ident || tokens[i].text(src) != "class" {
             continue;
         }
-        if i + 1 >= tokens.len() || !tokens[i + 1].is("=") {
+        if i + 1 >= tokens.len() || !tokens[i + 1].is(src, "=") {
             continue;
         }
         let mut j = i + 2;
-        while j < tokens.len() && !tokens[j].is(">") {
+        while j < tokens.len() && !tokens[j].is(src, ">") {
             if tokens[j].kind == TokenKind::Str {
                 let base = tokens[j].start;
-                let content = &tokens[j].text;
+                let content = &tokens[j].text(src);
                 let mut start = 0usize;
                 for (idx, ch) in content.char_indices() {
                     if ch.is_whitespace() {
@@ -1947,6 +2066,9 @@ export default Component.extend(SharedMixin, {
             fn read_file(&self, _: &str) -> Option<String> {
                 None
             }
+            fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member> {
+                default_body_members(doc, body, self, root)
+            }
             fn find_service(&self, name: &str) -> Option<String> {
                 (name == "api" || name == "mail").then(|| format!("/app/services/{name}.js"))
             }
@@ -1969,6 +2091,9 @@ export default Component.extend(SharedMixin, {
             fn read_file(&self, path: &str) -> Option<String> {
                 (path == "/app/mixins/shared.js")
                     .then(|| "import Mixin from '@ember/object/mixin';\nexport default Mixin.create({ sharedProp: 42 });\n".into())
+            }
+            fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member> {
+                default_body_members(doc, body, self, root)
             }
             fn find_service(&self, _: &str) -> Option<String> {
                 None
@@ -2045,6 +2170,9 @@ export default Component.extend({
             matches!(path, "/app/services/api.js" | "/app/services/mail.js" | "/app/services/legacy.js")
                 .then(|| SERVICE.to_owned())
         }
+        fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member> {
+            default_body_members(doc, body, self, root)
+        }
         fn find_service(&self, name: &str) -> Option<String> {
             (name == "api" || name == "mail" || name == "legacy").then(|| format!("/app/services/{name}.js"))
         }
@@ -2099,6 +2227,9 @@ export default Component.extend({
                     _ => None,
                 }
             }
+            fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member> {
+                default_body_members(doc, body, self, root)
+            }
             fn find_service(&self, _: &str) -> Option<String> {
                 None
             }
@@ -2130,6 +2261,9 @@ export default Component.extend(Shared, Scoped, {
                     "/app/node_modules/ember-translations/addon/services/translations.js" => Some(I18N_SERVICE.into()),
                     _ => None,
                 }
+            }
+            fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member> {
+                default_body_members(doc, body, self, root)
             }
             fn find_service(&self, name: &str) -> Option<String> {
                 (name == "translations").then(|| "/app/app/services/translations.js".to_owned())
@@ -2171,6 +2305,9 @@ export default Component.extend({
         impl ProjectAccess for DemoProject {
             fn read_file(&self, path: &str) -> Option<String> {
                 (path == "/app/services/api.js").then(|| SERVICE_SRC.to_owned())
+            }
+            fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member> {
+                default_body_members(doc, body, self, root)
             }
             fn find_service(&self, name: &str) -> Option<String> {
                 (name == "api").then(|| "/app/services/api.js".to_owned())
@@ -2311,6 +2448,9 @@ export default Component.extend({
             fn read_file(&self, path: &str) -> Option<String> {
                 (path == "/app/services/settings.js").then(|| SETTINGS_SVC.to_owned())
             }
+            fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member> {
+                default_body_members(doc, body, self, root)
+            }
             fn find_service(&self, name: &str) -> Option<String> {
                 (name == "settings").then(|| "/app/services/settings.js".to_owned())
             }
@@ -2407,5 +2547,36 @@ export default Component.extend({
         let at = caret_in(CHAIN, "this.api.fetchUser()", "this.".len() + 1);
         let got = resolve_definition(&doc, at, &ChainProject, "").unwrap();
         assert_eq!(got.location.path, "/app/services/api.js");
+    }
+
+    #[test]
+    fn translation_keys_report_exact_ranges_with_crlf_and_utf16() {
+        let yaml = "demo:\r\n  heading: Hello\r\n  café: Hi\r\n";
+        let keys = translation_keys("/app/translations/en.yaml", yaml);
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[1].0, "demo.heading");
+        assert_eq!(keys[1].1.start, Position::new(1, 2));
+        assert_eq!(keys[1].1.end, Position::new(1, 9));
+        assert_eq!(keys[2].0, "demo.café");
+        assert_eq!(keys[2].1.start, Position::new(2, 2));
+        assert_eq!(keys[2].1.end, Position::new(2, 6));
+
+        let json = "{\"a\":{\"title\":\"x\"},\"b\":{\"title\":\"y\"}}";
+        let keys = translation_keys("/app/translations/en.json", json);
+        assert_eq!(keys.len(), 4);
+        assert_eq!(keys[1].1.start, Position::new(0, 7));
+        assert_eq!(keys[1].1.end, Position::new(0, 12));
+    }
+
+    #[test]
+    fn token_text_avoids_allocation_for_plain_strings() {
+        let src = "import { foo as bar } from 'my-app/services/api';\nfoo('a\\nb');\n";
+        let tokens = tokenize(src);
+        assert_eq!(tokens[1].text(src).as_ref(), "{");
+        let escaped = tokens.iter().find(|t| t.kind == TokenKind::Str && t.text(src).as_ref() == "a\nb");
+        assert!(escaped.is_some());
+        let model = parse_model("/app/components/demo.js", src);
+        assert_eq!(model.imports.len(), 1);
+        assert_eq!(model.imports[0].local, "bar");
     }
 }
