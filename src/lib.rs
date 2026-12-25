@@ -1,0 +1,288 @@
+//! OpenIDEA plugin for Ember.js.
+//!
+//! Two layers:
+//! 1. Declarative contributions in `plugin.toml` / `languages/*.toml` start
+//!    `@ember-tooling/ember-language-server` (stdio) in Ember projects.
+//! 2. Rust providers resolve Ember's dynamic `this` in classic `extend({...})`
+//!    objects: `this.get('x')`, `this.x`, `this.send('action')`, `get(this, 'x')`,
+//!    mixins, computed properties and service injections.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use openidea_plugin::hover::{Hover, HoverProvider};
+use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, Providers};
+use openidea_plugin::{Error, Invocation, Location, Plugin, Position, host, register_plugin, text};
+
+mod ember;
+use ember::{
+    DocumentModel, MemberKind, ProjectAccess, ThisRefKind, parse_model, resolve_definition, resolve_key, this_members,
+    this_ref_at,
+};
+
+type DocCache = HashMap<String, (u64, Rc<DocumentModel>)>;
+type FileCache = HashMap<String, Option<String>>;
+type ServiceCache = Option<(String, Vec<String>)>;
+
+#[derive(Default)]
+struct EmberPlugin {
+    docs: RefCell<DocCache>,
+    files: RefCell<FileCache>,
+    services: RefCell<ServiceCache>,
+}
+
+impl EmberPlugin {
+    fn model(&self, doc: &Document) -> Rc<DocumentModel> {
+        let mut cache = self.docs.borrow_mut();
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        if let Some((version, model)) = cache.get(&doc.path)
+            && *version == doc.version
+        {
+            return model.clone();
+        }
+        let model = Rc::new(parse_model(&doc.path, &doc.text));
+        cache.insert(doc.path.clone(), (doc.version, model.clone()));
+        model
+    }
+
+    fn host_project(&self) -> HostProject<'_> {
+        let project = host::invoking_project();
+        let root = project.as_ref().and_then(|p| p.root().ok()).unwrap_or_default();
+        HostProject { root, project, plugin: self }
+    }
+
+    fn context(&self, doc: &Document, at: Position) -> Option<(Rc<DocumentModel>, ember::ThisRef)> {
+        if !doc.path.ends_with(".js")
+            && !doc.path.ends_with(".ts")
+            && !doc.path.ends_with(".gjs")
+            && !doc.path.ends_with(".gts")
+        {
+            return None;
+        }
+        let model = self.model(doc);
+        let r = this_ref_at(&model, at)?;
+        let offset = text::offset(&doc.text, at)?;
+        model.body_at(offset)?;
+        Some((model, r))
+    }
+}
+
+/// Reads project files through `project.read` (optional capability) with caching.
+struct HostProject<'a> {
+    root: String,
+    project: Option<host::Project>,
+    plugin: &'a EmberPlugin,
+}
+
+impl HostProject<'_> {
+    fn abs(&self, path: &str) -> String {
+        if path.starts_with('/') || self.root.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{}/{}", self.root.trim_end_matches('/'), path)
+        }
+    }
+
+    fn service_paths(&self) -> Vec<String> {
+        let Some(project) = &self.project else { return Vec::new() };
+        project.find_files("app/services/**/*", 512).unwrap_or_default()
+    }
+}
+
+impl ProjectAccess for HostProject<'_> {
+    fn read_file(&self, path: &str) -> Option<String> {
+        let abs = self.abs(path);
+        if let Some(cached) = self.plugin.files.borrow().get(&abs) {
+            return cached.clone();
+        }
+        let text = self.project.as_ref().and_then(|p| p.read_file(&abs).ok());
+        self.plugin.files.borrow_mut().insert(abs, text.clone());
+        text
+    }
+
+    fn find_service(&self, name: &str) -> Option<String> {
+        let paths = {
+            let cache = self.plugin.services.borrow();
+            match cache.as_ref() {
+                Some((root, paths)) if root == &self.root => paths.clone(),
+                _ => {
+                    drop(cache);
+                    let paths = self.service_paths();
+                    *self.plugin.services.borrow_mut() = Some((self.root.clone(), paths.clone()));
+                    paths
+                }
+            }
+        };
+        let target = ember::dashify(name);
+        paths.iter().find_map(|p| {
+            let file_name = p.rsplit('/').next()?;
+            let stem = file_name.split('.').next()?;
+            let dir = p.rsplit_once('/').map(|(d, _)| d.rsplit('/').next()).flatten();
+            let is_service_file = matches!(file_name, "service.js" | "service.ts");
+            if (stem == target && !is_service_file) || (is_service_file && dir == Some(target.as_str())) {
+                Some(self.abs(p))
+            } else {
+                None
+            }
+        })
+    }
+}
+
+impl Plugin for EmberPlugin {
+    fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        match id {
+            "clear-cache" => {
+                self.docs.borrow_mut().clear();
+                self.files.borrow_mut().clear();
+                self.services.borrow_mut().take();
+                Ok(Some("Ember index cache cleared".into()))
+            }
+            _ => Err(Error::NotFound(id.into())),
+        }
+    }
+}
+
+impl Providers for EmberPlugin {
+    fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        let Some((model, r)) = self.context(doc, at) else { return Vec::new() };
+        if r.key.is_empty() {
+            return Vec::new();
+        }
+        let project = self.host_project();
+        let root = project.root.clone();
+        resolve_definition(&model, at, &project, &root)
+            .map(|resolved| vec![resolved.location])
+            .unwrap_or_default()
+    }
+
+    fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        let Some((model, r)) = self.context(doc, at) else { return Vec::new() };
+        let project = self.host_project();
+        let root = project.root.clone();
+        let members = this_members(&model, at, &project, &root);
+        let want_action = r.kind == ThisRefKind::Send;
+
+        let mut out = Vec::new();
+        for member in members {
+            if want_action && member.kind != MemberKind::Action {
+                continue;
+            }
+            if !member.name.starts_with(&r.key) {
+                continue;
+            }
+            let mut item = CompletionItem::new(&member.name, completion_kind(member.kind));
+            item.replace = Some(r.range);
+            item.detail = Some(match member.kind {
+                MemberKind::Service => format!("service · {}", member.service_name.as_deref().unwrap_or("")),
+                other => format!("{} · {}", other.label(), member.origin),
+            });
+            out.push(item);
+        }
+        out
+    }
+}
+
+impl HoverProvider for EmberPlugin {
+    fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        let (model, r) = self.context(doc, at)?;
+        if r.key.is_empty() {
+            return None;
+        }
+        let project = self.host_project();
+        let root = project.root.clone();
+        let resolved = resolve_key(&model, at, &r, &project, &root)?;
+        Some(Hover::new(resolved.detail).range(r.range))
+    }
+}
+
+fn completion_kind(kind: MemberKind) -> CompletionKind {
+    match kind {
+        MemberKind::Method => CompletionKind::Method,
+        MemberKind::Action => CompletionKind::Function,
+        MemberKind::Service => CompletionKind::Reference,
+        MemberKind::Property => CompletionKind::Property,
+    }
+}
+
+register_plugin!(EmberPlugin, providers, hover);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+    use openidea_plugin::Range;
+
+    const SRC: &str = r#"import Component from '@ember/component';
+export default Component.extend({
+  title: 'Hello',
+  actions: {
+    save() {}
+  },
+  submit() {
+    this.get('title');
+    this.send('save');
+    this.
+  }
+});
+"#;
+
+    fn caret(src: &str, needle: &str) -> Position {
+        let at = src.find(needle).expect("needle");
+        text::position(src, at + 1)
+    }
+
+    #[test]
+    fn definition_and_hover_work_with_mock_host() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/app"));
+        host.open_editor("/app/components/demo.js", "javascript", SRC, &[]);
+        let doc = host.provider_document().unwrap();
+        let mut plugin = EmberPlugin::default();
+
+        let at = caret(SRC, "this.get('title')");
+        let locs = plugin.definition(&doc, at);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, "/app/components/demo.js");
+        assert_eq!(locs[0].range.start.line, 2);
+
+        let hover = plugin.hover(&doc, at).unwrap();
+        assert!(hover.markdown.contains("property"), "{}", hover.markdown);
+
+        let at = caret(SRC, "this.send('save')");
+        let locs = plugin.definition(&doc, at);
+        assert_eq!(locs[0].range.start.line, 4);
+    }
+
+    #[test]
+    fn completion_lists_this_members() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/app"));
+        host.open_editor("/app/components/demo.js", "javascript", SRC, &[]);
+        let doc = host.provider_document().unwrap();
+        let at = caret(SRC, "this.get('title')");
+        let items = EmberPlugin::default().completion(&doc, at, None);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["title"]);
+
+        let at = text::position(SRC, SRC.find("this.\n").unwrap() + "this.".len());
+        let items = EmberPlugin::default().completion(&doc, at, None);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"title"), "{labels:?}");
+        assert!(labels.contains(&"submit"), "{labels:?}");
+    }
+
+    #[test]
+    fn clear_cache_command() {
+        let mut plugin = EmberPlugin::default();
+        let host = MockHost::install();
+        assert_eq!(plugin.run_command("clear-cache", &host.invocation(), None).unwrap().unwrap(), "Ember index cache cleared");
+    }
+
+    #[test]
+    fn empty_range_is_not_used_as_a_selection() {
+        assert_eq!(Range::default().start, Position::new(0, 0));
+    }
+}

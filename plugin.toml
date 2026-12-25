@@ -1,0 +1,58 @@
+id = "local.openidea-ember"
+name = "Ember.js"
+version = "0.1.0"
+description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), plus Ember-aware Go to Definition, completion and hover for `this`, `this.get(...)`, mixins, actions and services inside `extend({...})`."
+authors = ["OpenIDEA user"]
+license = "MIT"
+categories = ["languages", "frameworks"]
+engines.openidea = "^1.24"
+wasm = "dist/plugin.wasm"
+
+[capabilities]
+optional = ["project.read"]
+
+[capabilities.reasons]
+"project.read" = "Reads app/mixins and app/services files to follow mixins and service injections. Ember `this` navigation within the open file works without it."
+
+# .hbs / .handlebars and .gjs / .gts have no built-in language id in OpenIDEA.
+[[contributes.languages]]
+path = "languages/handlebars.toml"
+
+[[contributes.languages]]
+path = "languages/glimmer.toml"
+
+# ELS joins the built-in JS/TS servers, but only below an Ember project root marker.
+[[contributes.languageServers]]
+name = "ember-language-server"
+command = "ember-language-server"
+args = ["--stdio"]
+root-markers = [
+  "ember-cli-build.js",
+  "package.json#devDependencies.ember-source",
+  "package.json#dependencies.ember-source",
+  "package.json#devDependencies.ember-cli",
+]
+require-root-marker = true
+languages = ["javascript", "typescript", "javascriptreact", "typescriptreact"]
+features = [
+  "completion",
+  "hover",
+  "definition",
+  "references",
+  "document-symbol",
+  "document-highlight",
+  "folding-range",
+  "code-action",
+  "diagnostics",
+]
+install-hint = "npm i -g @ember-tooling/ember-language-server"
+
+# Resolves Ember dynamic `this` in classic extend()/Mixin.create() objects.
+[[contributes.providers]]
+kinds = ["definition", "completion", "hover"]
+languages = ["javascript", "typescript", "glimmer"]
+
+[[contributes.commands]]
+id = "clear-cache"
+title = "Ember: Clear Index Cache"
+category = "Ember"

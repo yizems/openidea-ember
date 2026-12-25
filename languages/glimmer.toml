@@ -1,0 +1,32 @@
+id = "glimmer"
+name = "Glimmer JS/TS"
+extensions = ["gjs", "gts"]
+line-comment = "//"
+block-comment = ["/*", "*/"]
+indent = { tab-size = 2, insert-spaces = true }
+ui-mode = "JavaScript"
+tree-sitter = "javascript"
+
+[[language-servers]]
+name = "ember-language-server"
+command = "ember-language-server"
+args = ["--stdio"]
+root-markers = [
+  "ember-cli-build.js",
+  "package.json#devDependencies.ember-source",
+  "package.json#dependencies.ember-source",
+  "package.json#devDependencies.ember-cli",
+]
+require-root-marker = true
+features = [
+  "completion",
+  "hover",
+  "definition",
+  "references",
+  "document-symbol",
+  "document-highlight",
+  "folding-range",
+  "code-action",
+  "diagnostics",
+]
+install-hint = "npm i -g @ember-tooling/ember-language-server"

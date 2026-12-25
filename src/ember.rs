@@ -1,0 +1,931 @@
+//! Ember-aware static analysis for classic `extend()` / `Mixin.create()` objects.
+//!
+//! Everything here is pure (no host calls), so it can be unit tested with `cargo test`
+//! and runs comfortably inside the ~50 ms editor provider budget.
+
+use std::collections::HashSet;
+
+use openidea_plugin::{Location, Position, Range, text};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    Ident,
+    Str,
+    Punct,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub kind: TokenKind,
+    /// For `Str`, the unescaped string contents; otherwise the source text.
+    pub text: String,
+    /// Byte offsets of `text` in the source (for `Str`, excludes the quotes).
+    pub start: usize,
+    pub end: usize,
+    /// Byte offsets including the quotes of a string literal.
+    pub raw_start: usize,
+    pub raw_end: usize,
+}
+
+impl Token {
+    fn at(&self, src: &str) -> Range {
+        Range::new(text::position(src, self.start), text::position(src, self.end))
+    }
+
+    fn is(&self, s: &str) -> bool {
+        self.kind != TokenKind::Str && self.text == s
+    }
+}
+
+pub fn tokenize(src: &str) -> Vec<Token> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < src.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Comments
+        if c == b'/' && i + 1 < src.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < src.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < src.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < src.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(src.len());
+            continue;
+        }
+        // Strings (single, double, template). Template interpolations are opaque.
+        if matches!(c, b'\'' | b'"' | b'`') {
+            let quote = c as char;
+            let raw_start = i;
+            i += 1;
+            let content_start = i;
+            let mut unescaped = String::new();
+            while i < src.len() {
+                let ch = src[i..].chars().next().unwrap();
+                if ch == '\\' {
+                    i += 1;
+                    let Some(esc) = src[i..].chars().next() else { break };
+                    i += esc.len_utf8();
+                    match esc {
+                        'n' => unescaped.push('\n'),
+                        't' => unescaped.push('\t'),
+                        'r' => unescaped.push('\r'),
+                        '0' => unescaped.push('\0'),
+                        other => unescaped.push(other),
+                    }
+                    continue;
+                }
+                if ch == quote {
+                    break;
+                }
+                unescaped.push(ch);
+                i += ch.len_utf8();
+            }
+            let content_end = i.min(src.len());
+            if i < src.len() {
+                i += 1;
+            }
+            out.push(Token {
+                kind: TokenKind::Str,
+                text: unescaped,
+                start: content_start,
+                end: content_end,
+                raw_start,
+                raw_end: i,
+            });
+            continue;
+        }
+        // Identifiers
+        let ch = src[i..].chars().next().unwrap();
+        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' || (!ch.is_ascii() && ch.is_alphabetic()) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < src.len() {
+                let next = src[i..].chars().next().unwrap();
+                if next.is_ascii_alphanumeric() || next == '_' || next == '$' || (!next.is_ascii() && next.is_alphanumeric()) {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push(Token {
+                kind: TokenKind::Ident,
+                text: src[start..i].to_owned(),
+                start,
+                end: i,
+                raw_start: start,
+                raw_end: i,
+            });
+            continue;
+        }
+        let start = i;
+        i += ch.len_utf8();
+        let kind = if "{}[]()<>.,:;?=+-*/%!&|^~".contains(ch) {
+            TokenKind::Punct
+        } else {
+            TokenKind::Other
+        };
+        out.push(Token {
+            kind,
+            text: ch.to_string(),
+            start,
+            end: i,
+            raw_start: start,
+            raw_end: i,
+        });
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberKind {
+    Property,
+    Method,
+    Action,
+    Service,
+}
+
+impl MemberKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Property => "property",
+            Self::Method => "method",
+            Self::Action => "action",
+            Self::Service => "service",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub name: String,
+    pub range: Range,
+    pub kind: MemberKind,
+    /// Service name passed to `service('name')`, if this is a service injection.
+    pub service_name: Option<String>,
+    pub origin: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Import {
+    pub local: String,
+    pub path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectBody {
+    pub start: usize,
+    pub end: usize,
+    pub members: Vec<Member>,
+    pub mixins: Vec<String>,
+    pub decl_name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DocumentModel {
+    pub path: String,
+    pub text: String,
+    pub tokens: Vec<Token>,
+    pub bodies: Vec<ObjectBody>,
+    pub imports: Vec<Import>,
+}
+
+/// Index of the closing delimiter matching the opener at `open`, or `None`.
+fn matching(tokens: &[Token], open: usize, opener: &str, closer: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for j in open..tokens.len() {
+        if tokens[j].is(opener) {
+            depth += 1;
+        } else if tokens[j].is(closer) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+/// Splits token range `[start, end)` by top-level commas (bracket depth 0).
+fn split_args(tokens: &[Token], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut item = start;
+    for k in start..end {
+        let t = &tokens[k].text;
+        match t.as_str() {
+            "(" | "{" | "[" => depth += 1,
+            ")" | "}" | "]" => depth -= 1,
+            "," if depth == 0 => {
+                if item < k {
+                    out.push((item, k));
+                }
+                item = k + 1;
+            }
+            _ => {}
+        }
+    }
+    if item < end {
+        out.push((item, end));
+    }
+    out
+}
+
+fn parse_imports(tokens: &[Token]) -> Vec<Import> {
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        if !tokens[i].is("import") || (i > 0 && tokens[i - 1].kind == TokenKind::Ident) {
+            continue;
+        }
+        let mut j = i + 1;
+        let mut locals = Vec::new();
+        let mut path: Option<String> = None;
+        while j < tokens.len() && !tokens[j].is(";") {
+            if tokens[j].kind == TokenKind::Str {
+                path = Some(tokens[j].text.clone());
+                break;
+            }
+            if tokens[j].is("from") {
+                j += 1;
+                continue;
+            }
+            if tokens[j].is("*") {
+                if j + 2 < tokens.len() && tokens[j + 1].is("as") && tokens[j + 2].kind == TokenKind::Ident {
+                    locals.push(tokens[j + 2].text.clone());
+                    j += 3;
+                    continue;
+                }
+            } else if tokens[j].is("{") {
+                let Some(close) = matching(tokens, j, "{", "}") else { break };
+                for (a, b) in split_args(tokens, j + 1, close) {
+                    if b - a >= 3 && tokens[a + 1].is("as") {
+                        locals.push(tokens[a + 2].text.clone());
+                    } else if b - a >= 1 && tokens[a].kind == TokenKind::Ident {
+                        locals.push(tokens[a].text.clone());
+                    }
+                }
+                j = close + 1;
+                continue;
+            } else if tokens[j].kind == TokenKind::Ident && !tokens[j].is("from") {
+                locals.push(tokens[j].text.clone());
+            }
+            j += 1;
+        }
+        if let Some(path) = path {
+            for local in locals {
+                out.push(Import { local, path: path.clone() });
+            }
+        }
+    }
+    out
+}
+
+fn first_string_arg(tokens: &[Token], start: usize, end: usize) -> Option<String> {
+    (start..end).find(|&k| tokens[k].kind == TokenKind::Str).map(|k| tokens[k].text.clone())
+}
+
+/// Parses top-level `key: value` entries of an object literal body `[start, end)`.
+fn parse_members(tokens: &[Token], src: &str, path: &str, origin: &str, start: usize, end: usize) -> Vec<Member> {
+    let mut members = Vec::new();
+    for (a, b) in split_args(tokens, start, end) {
+        let mut k = a;
+        let mut decorator_service = false;
+        while k < b && tokens[k].is("@") {
+            if k + 1 < b && tokens[k + 1].text.contains("service") {
+                decorator_service = true;
+            }
+            k += 2;
+        }
+        if k >= b {
+            continue;
+        }
+        let key_token = &tokens[k];
+        let (name, range, value_start) = if key_token.kind == TokenKind::Ident || key_token.kind == TokenKind::Str {
+            if k + 1 < b && tokens[k + 1].is(":") {
+                (key_token.text.clone(), key_token.at(src), k + 2)
+            } else if k + 1 < b && tokens[k + 1].is("(") {
+                // Shorthand method `foo() { ... }`
+                (key_token.text.clone(), key_token.at(src), k + 1)
+            } else {
+                // Shorthand property `foo,`
+                (key_token.text.clone(), key_token.at(src), b)
+            }
+        } else {
+            continue;
+        };
+        let value_end = b;
+        let value = &tokens[value_start..value_end];
+        let has_function = value.iter().any(|t| t.is("function") || t.is("=>"));
+        let service_call = value
+            .windows(2)
+            .any(|w| w[0].is("service") && w[1].is("("))
+            || value
+                .windows(4)
+                .any(|w| w[0].is("inject") && w[1].is("(") && w[2].is("service") && w[3].is("("));
+
+        if service_call || decorator_service {
+            let service_name = first_string_arg(value, 0, value.len()).unwrap_or_else(|| name.clone());
+            members.push(Member {
+                name,
+                range,
+                kind: MemberKind::Service,
+                service_name: Some(service_name),
+                origin: origin.to_owned(),
+                path: path.to_owned(),
+            });
+            continue;
+        }
+
+        // `actions: { save() {}, ... }`
+        if value.len() >= 2 && value[0].is("{") && name == "actions" {
+            let Some(close) = matching(tokens, value_start, "{", "}") else { continue };
+            for nested in parse_members(tokens, src, path, &format!("{origin}.actions"), value_start + 1, close) {
+                members.push(Member { kind: MemberKind::Action, ..nested });
+            }
+        }
+
+        let computed = value.first().is_some_and(|t| t.is("computed"));
+        let kind = if has_function && !computed { MemberKind::Method } else { MemberKind::Property };
+        members.push(Member {
+            name,
+            range,
+            kind,
+            service_name: None,
+            origin: origin.to_owned(),
+            path: path.to_owned(),
+        });
+    }
+    members
+}
+
+/// Expression chain before `.extend` / `.create`, e.g. `Component` or `Ember.Component`.
+fn call_label(tokens: &[Token], dot_index: usize) -> String {
+    let mut parts = Vec::new();
+    let mut j = dot_index;
+    while j >= 2 && tokens[j - 1].is(".") && tokens[j - 2].kind == TokenKind::Ident {
+        parts.push(tokens[j - 2].text.clone());
+        j -= 2;
+    }
+    if parts.is_empty() {
+        "object".to_owned()
+    } else {
+        parts.reverse();
+        parts.join(".")
+    }
+}
+
+pub fn parse_model(path: &str, src: &str) -> DocumentModel {
+    let tokens = tokenize(src);
+    let imports = parse_imports(&tokens);
+    let mut bodies = Vec::new();
+
+    for i in 0..tokens.len() {
+        let method = tokens[i].text.as_str();
+        if !matches!(method, "extend" | "create" | "reopen" | "reopenClass")
+            || tokens[i].kind != TokenKind::Ident
+            || i + 1 >= tokens.len()
+            || !tokens[i + 1].is("(")
+        {
+            continue;
+        }
+        let Some(close) = matching(&tokens, i + 1, "(", ")") else { continue };
+        let label = if i >= 2 && tokens[i - 1].is(".") {
+            call_label(&tokens, i)
+        } else {
+            method.to_owned()
+        };
+        let mut mixins = Vec::new();
+        let mut members = Vec::new();
+        let mut body_span: Option<(usize, usize)> = None;
+        for (a, b) in split_args(&tokens, i + 2, close) {
+            if tokens[a].is("{") {
+                let Some(obj_close) = matching(&tokens, a, "{", "}") else { continue };
+                if obj_close + 1 != b {
+                    continue;
+                }
+                body_span = Some((tokens[a].raw_start, tokens[obj_close].raw_end));
+                members = parse_members(&tokens, src, path, &format!("{label}.{method}"), a + 1, obj_close);
+            } else if b - a == 1 && tokens[a].kind == TokenKind::Ident {
+                mixins.push(tokens[a].text.clone());
+            } else if tokens[a].kind == TokenKind::Ident
+                && tokens[a].text != "function"
+                && !tokens[a..b].iter().any(|t| t.is("(") || t.is("{") || t.is("="))
+            {
+                // `Mixin` / `Another.Mixin` expression argument
+                mixins.push(tokens[a].text.clone());
+            }
+        }
+        if let Some((start, end)) = body_span {
+            bodies.push(ObjectBody { start, end, members, mixins, decl_name: None });
+        }
+    }
+
+    // Associate `const MyMixin = Mixin.create({ ... })` with its body.
+    for i in 0..tokens.len() {
+        if !matches!(tokens[i].text.as_str(), "const" | "let" | "var") || i + 2 >= tokens.len() {
+            continue;
+        }
+        if tokens[i + 1].kind != TokenKind::Ident || !tokens[i + 2].is("=") {
+            continue;
+        }
+        let name = tokens[i + 1].text.clone();
+        let after_eq = tokens[i + 2].raw_end;
+        if let Some(body) = bodies.iter_mut().find(|b| b.decl_name.is_none() && b.start >= after_eq) {
+            body.decl_name = Some(name);
+        }
+    }
+
+    DocumentModel { path: path.to_owned(), text: src.to_owned(), tokens, bodies, imports }
+}
+
+impl DocumentModel {
+    /// Innermost `extend`/`create` object body enclosing `offset`.
+    pub fn body_at(&self, offset: usize) -> Option<&ObjectBody> {
+        self.bodies
+            .iter()
+            .filter(|b| b.start < offset && offset <= b.end)
+            .max_by_key(|b| b.start)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThisRefKind {
+    /// `this.foo` / `this.foo()`
+    Member,
+    /// `this.get('foo')` / `get(this, 'foo')` / `this.getWithDefault('foo', …)`
+    Get,
+    /// `this.set('foo', …)` / `this.toggleProperty('foo')`
+    Set,
+    /// `this.send('foo')` / `this.actions.foo`
+    Send,
+}
+
+#[derive(Clone, Debug)]
+pub struct ThisRef {
+    pub key: String,
+    pub range: Range,
+    pub kind: ThisRefKind,
+}
+
+const GET_METHODS: &[&str] = &["get", "getWithDefault", "cacheFor", "getProperties"];
+const SET_METHODS: &[&str] = &["set", "setProperties", "toggleProperty", "notifyPropertyChange", "incrementProperty", "decrementProperty"];
+const SEND_METHODS: &[&str] = &["send", "sendAction"];
+
+fn token_index_at(tokens: &[Token], offset: usize) -> Option<usize> {
+    let mut chosen = None;
+    for (i, t) in tokens.iter().enumerate() {
+        if t.raw_start <= offset && offset < t.raw_end {
+            return Some(i);
+        }
+        if t.raw_end <= offset {
+            chosen = Some(i);
+        }
+    }
+    chosen
+}
+
+/// Detects an Ember `this` reference at `at` (definition or completion caret).
+pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
+    let offset = text::offset(&doc.text, at)?;
+    let ti = token_index_at(&doc.tokens, offset)?;
+    let tokens = &doc.tokens;
+    let src = &doc.text;
+
+    // `this.actions.<name>` (caret anywhere on the expression)
+    for name_idx in 4..tokens.len() {
+        if tokens[name_idx].kind == TokenKind::Ident
+            && tokens[name_idx - 1].is(".")
+            && tokens[name_idx - 2].is("actions")
+            && tokens[name_idx - 3].is(".")
+            && tokens[name_idx - 4].is("this")
+            && (name_idx - 4..=name_idx).contains(&ti)
+        {
+            return Some(ThisRef {
+                key: tokens[name_idx].text.clone(),
+                range: tokens[name_idx].at(src),
+                kind: ThisRefKind::Send,
+            });
+        }
+    }
+
+    // `this.get('key')`, `this.set('key', …)`, `this.send('action')`
+    for method_idx in 4..tokens.len().saturating_sub(2) {
+        if tokens[method_idx].kind != TokenKind::Ident
+            || !tokens[method_idx - 1].is(".")
+            || !tokens[method_idx - 2].is("this")
+            || !tokens[method_idx + 1].is("(")
+            || tokens[method_idx + 2].kind != TokenKind::Str
+        {
+            continue;
+        }
+        let method = tokens[method_idx].text.as_str();
+        let kind = if GET_METHODS.contains(&method) {
+            ThisRefKind::Get
+        } else if SET_METHODS.contains(&method) {
+            ThisRefKind::Set
+        } else if SEND_METHODS.contains(&method) {
+            ThisRefKind::Send
+        } else {
+            continue;
+        };
+        let str_idx = method_idx + 2;
+        if (method_idx - 2..=str_idx).contains(&ti) {
+            return Some(ThisRef { key: tokens[str_idx].text.clone(), range: tokens[str_idx].at(src), kind });
+        }
+    }
+
+    // `get(this, 'key')` / `set(this, 'key', …)`
+    for fn_idx in 0..tokens.len().saturating_sub(4) {
+        if tokens[fn_idx].kind == TokenKind::Ident
+            && matches!(tokens[fn_idx].text.as_str(), "get" | "set")
+            && tokens[fn_idx + 1].is("(")
+            && tokens[fn_idx + 2].is("this")
+            && tokens[fn_idx + 3].is(",")
+            && tokens[fn_idx + 4].kind == TokenKind::Str
+            && (fn_idx..=fn_idx + 4).contains(&ti)
+        {
+            let kind = if tokens[fn_idx].is("get") { ThisRefKind::Get } else { ThisRefKind::Set };
+            return Some(ThisRef {
+                key: tokens[fn_idx + 4].text.clone(),
+                range: tokens[fn_idx + 4].at(src),
+                kind,
+            });
+        }
+    }
+
+    // `this.<name>` (caret anywhere on the expression, also partial names for completion)
+    for name_idx in 2..tokens.len() {
+        if tokens[name_idx].kind == TokenKind::Ident
+            && tokens[name_idx - 1].is(".")
+            && tokens[name_idx - 2].is("this")
+            && (name_idx - 2..=name_idx).contains(&ti)
+        {
+            return Some(ThisRef {
+                key: tokens[name_idx].text.clone(),
+                range: tokens[name_idx].at(src),
+                kind: ThisRefKind::Member,
+            });
+        }
+    }
+
+    // Completion right after `this.`
+    if ti >= 1 && tokens[ti].is(".") && tokens[ti - 1].is("this") && offset >= tokens[ti].raw_start {
+        let pos = text::position(src, tokens[ti].raw_end);
+        return Some(ThisRef { key: String::new(), range: Range::new(pos, pos), kind: ThisRefKind::Member });
+    }
+
+    None
+}
+
+/// Project files needed for cross-file mixins and service injections.
+pub trait ProjectAccess {
+    /// Absolute path -> file text, when available.
+    fn read_file(&self, path: &str) -> Option<String>;
+    /// Absolute path of the service file for `name`, e.g. `app/services/api.js`.
+    fn find_service(&self, name: &str) -> Option<String>;
+}
+
+#[cfg(test)]
+pub struct EmptyProject;
+
+#[cfg(test)]
+impl ProjectAccess for EmptyProject {
+    fn read_file(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn find_service(&self, _: &str) -> Option<String> {
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    pub location: Location,
+    pub detail: String,
+}
+
+/// Candidate absolute file paths for a relative or classic app-tree import.
+fn resolve_import_candidates(from_path: &str, import_path: &str, root: &str) -> Vec<String> {
+    let root = root.trim_end_matches('/');
+    let mut bases = Vec::new();
+    if let Some(rel) = import_path.strip_prefix('.') {
+        if let Some(base) = std::path::Path::new(from_path).parent() {
+            bases.push(base.join(rel.trim_start_matches('/')).to_string_lossy().into_owned());
+        }
+    } else {
+        let parts: Vec<&str> = import_path.split('/').collect();
+        if parts.len() > 1 {
+            // `my-app/mixins/foo` -> `app/mixins/foo`
+            bases.push(format!("{root}/app/{}", parts[1..].join("/")));
+        }
+        bases.push(format!("{root}/app/{import_path}"));
+        bases.push(format!("{root}/{import_path}"));
+    }
+    let mut out = Vec::new();
+    for base in bases {
+        for ext in ["js", "ts"] {
+            out.push(format!("{base}.{ext}"));
+            out.push(format!("{base}/index.{ext}"));
+        }
+    }
+    out
+}
+
+/// Converts `myApi` / `my-api` to `my-api`, and `api` to `api`.
+pub fn dashify(name: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_uppercase() && i > 0 && !out.ends_with('-') {
+            out.push('-');
+        }
+        out.extend(ch.to_lowercase());
+    }
+    out
+}
+
+fn collect_members(
+    doc: &DocumentModel,
+    body: &ObjectBody,
+    project: &dyn ProjectAccess,
+    root: &str,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> Vec<Member> {
+    let mut out = body.members.clone();
+    if depth >= 3 {
+        return out;
+    }
+    let mut mixin_names = body.mixins.clone();
+    for decl in &doc.bodies {
+        if let Some(name) = &decl.decl_name
+            && mixin_names.contains(name)
+            && visited.insert(format!("{}#{name}", doc.path))
+        {
+            for mut m in collect_members(doc, decl, project, root, visited, depth + 1) {
+                m.origin = name.clone();
+                out.push(m);
+            }
+        }
+    }
+    for name in mixin_names.drain(..) {
+        let Some(import) = doc.imports.iter().find(|i| i.local == name) else { continue };
+        for file in resolve_import_candidates(&doc.path, &import.path, root) {
+            if !visited.insert(file.clone()) {
+                continue;
+            }
+            let Some(text) = project.read_file(&file) else { continue };
+            let other = parse_model(&file, &text);
+            for other_body in &other.bodies {
+                for mut m in collect_members(&other, other_body, project, root, visited, depth + 1) {
+                    m.origin = name.clone();
+                    out.push(m);
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// Resolves the Ember symbol at `at` to a definition target.
+pub fn resolve_definition(
+    doc: &DocumentModel,
+    at: Position,
+    project: &dyn ProjectAccess,
+    root: &str,
+) -> Option<Resolved> {
+    let r = this_ref_at(doc, at)?;
+    if r.key.is_empty() {
+        return None;
+    }
+    resolve_key(doc, at, &r, project, root)
+}
+
+pub fn resolve_key(
+    doc: &DocumentModel,
+    at: Position,
+    r: &ThisRef,
+    project: &dyn ProjectAccess,
+    root: &str,
+) -> Option<Resolved> {
+    let offset = text::offset(&doc.text, at)?;
+    let body = doc.body_at(offset)?;
+    let members = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
+    let first = r.key.split('.').next().unwrap_or(&r.key);
+
+    let is_action = r.kind == ThisRefKind::Send;
+    let pick = |prefer_action: bool| {
+        members.iter().find(|m| {
+            m.name == first && (m.kind == MemberKind::Action) == prefer_action
+        })
+    };
+    let member = if is_action {
+        pick(true).or_else(|| pick(false))
+    } else {
+        pick(false).or_else(|| pick(true))
+    }?;
+
+    if member.kind == MemberKind::Service {
+        let service_name = member.service_name.as_deref().unwrap_or(&member.name);
+        let file = project.find_service(&dashify(service_name));
+        let (path, range, detail) = match file {
+            Some(path) => (
+                path.clone(),
+                Range::default(),
+                format!("**{}** · service `{}` → `{}`", member.name, service_name, path.trim_start_matches(root).trim_start_matches('/')),
+            ),
+            None => (
+                member.path.clone(),
+                member.range,
+                format!("**{}** · service `{}` injection", member.name, service_name),
+            ),
+        };
+        return Some(Resolved { location: Location { path, range }, detail });
+    }
+
+    let detail = format!(
+        "**{}** · {} in `{}`",
+        member.name,
+        member.kind.label(),
+        member.origin
+    );
+    Some(Resolved { location: Location { path: member.path.clone(), range: member.range }, detail })
+}
+
+/// Member names visible from `this` at `at`, for completion.
+pub fn this_members(
+    doc: &DocumentModel,
+    at: Position,
+    project: &dyn ProjectAccess,
+    root: &str,
+) -> Vec<Member> {
+    let Some(offset) = text::offset(&doc.text, at) else { return Vec::new() };
+    let Some(body) = doc.body_at(offset) else { return Vec::new() };
+    let mut out = collect_members(doc, body, project, root, &mut HashSet::new(), 0);
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.dedup_by(|a, b| a.name == b.name && a.kind == b.kind);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pos(src: &str, needle: &str) -> Position {
+        let at = src.find(needle).expect("needle");
+        text::position(src, at + 1)
+    }
+
+    const COMPONENT: &str = r#"import Component from '@ember/component';
+import { computed } from '@ember/object';
+import { inject as service } from '@ember/service';
+import SharedMixin from 'my-app/mixins/shared';
+
+export default Component.extend(SharedMixin, {
+  title: 'Hello',
+  api: service(),
+  mailer: service('mail'),
+  full: computed('title', function() {
+    return this.get('title');
+  }),
+  actions: {
+    save() {
+      this.send('refresh');
+    },
+    refresh() {}
+  },
+  run() {
+    this.get('title');
+    this.get('sharedProp');
+    this.get('api');
+    this.get('mailer');
+    this.full();
+    this.actions.refresh();
+    this.send('save');
+    get(this, 'title');
+  }
+});
+"#;
+
+    #[test]
+    fn resolves_this_get_and_this_member_in_extend() {
+        let doc = parse_model("/app/components/demo.js", COMPONENT);
+        let caret = pos(COMPONENT, "this.get('title')");
+        let got = resolve_definition(&doc, caret, &EmptyProject, "").unwrap();
+        assert_eq!(got.location.path, "/app/components/demo.js");
+        assert_eq!(got.location.range.start.line, 6);
+        assert!(got.detail.contains("property"), "{}", got.detail);
+
+        let caret = pos(COMPONENT, "this.full()");
+        let got = resolve_definition(&doc, caret, &EmptyProject, "").unwrap();
+        assert_eq!(got.location.range.start.line, 9);
+        assert!(got.detail.contains("property"), "{}", got.detail);
+    }
+
+    #[test]
+    fn resolves_actions_via_send_and_this_actions() {
+        let doc = parse_model("/app/components/demo.js", COMPONENT);
+        for needle in ["this.send('save')", "this.actions.refresh()"] {
+            let caret = pos(COMPONENT, needle);
+            let got = resolve_definition(&doc, caret, &EmptyProject, "").unwrap();
+            assert!(got.detail.contains("action"), "{needle}: {}", got.detail);
+            assert!(got.detail.contains("action"), "{}", got.detail);
+        }
+    }
+
+    #[test]
+    fn resolves_get_helper_and_computed_this() {
+        let doc = parse_model("/app/components/demo.js", COMPONENT);
+        let caret = pos(COMPONENT, "get(this, 'title')");
+        let got = resolve_definition(&doc, caret, &EmptyProject, "").unwrap();
+        assert_eq!(got.location.range.start.line, 6);
+
+        let inside_computed = COMPONENT.find("return this.get('title')").unwrap() + "return this".len();
+        let caret = text::position(COMPONENT, inside_computed);
+        let got = resolve_definition(&doc, caret, &EmptyProject, "").unwrap();
+        assert_eq!(got.location.range.start.line, 6);
+    }
+
+    #[test]
+    fn resolves_service_injection_to_app_services_file() {
+        struct Services;
+        impl ProjectAccess for Services {
+            fn read_file(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn find_service(&self, name: &str) -> Option<String> {
+                (name == "api" || name == "mail").then(|| format!("/app/services/{name}.js"))
+            }
+        }
+        let doc = parse_model("/app/components/demo.js", COMPONENT);
+        let caret = pos(COMPONENT, "this.get('api')");
+        let got = resolve_definition(&doc, caret, &Services, "").unwrap();
+        assert_eq!(got.location.path, "/app/services/api.js");
+        assert!(got.detail.contains("service"), "{}", got.detail);
+
+        let caret = pos(COMPONENT, "this.get('mailer')");
+        let got = resolve_definition(&doc, caret, &Services, "").unwrap();
+        assert_eq!(got.location.path, "/app/services/mail.js");
+    }
+
+    #[test]
+    fn follows_imported_mixin() {
+        struct Mixins;
+        impl ProjectAccess for Mixins {
+            fn read_file(&self, path: &str) -> Option<String> {
+                (path == "/app/mixins/shared.js")
+                    .then(|| "import Mixin from '@ember/object/mixin';\nexport default Mixin.create({ sharedProp: 42 });\n".into())
+            }
+            fn find_service(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let doc = parse_model("/app/components/demo.js", COMPONENT);
+        let caret = pos(COMPONENT, "this.get('sharedProp')");
+        let got = resolve_definition(&doc, caret, &Mixins, "").unwrap();
+        assert_eq!(got.location.path, "/app/mixins/shared.js");
+        assert_eq!(got.location.range.start.line, 1);
+        assert_eq!(got.detail.contains("SharedMixin"), true);
+    }
+
+    #[test]
+    fn this_members_collect_keys_for_completion() {
+        let doc = parse_model("/app/components/demo.js", COMPONENT);
+        let caret = pos(COMPONENT, "this.full()");
+        let members = this_members(&doc, caret, &EmptyProject, "");
+        let names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"title"));
+        assert!(names.contains(&"full"));
+        assert!(names.contains(&"api"));
+        assert!(names.contains(&"save"));
+    }
+
+    #[test]
+    fn completion_after_this_dot() {
+        let src = "export default Component.extend({\n  foo() { this. }\n});\n";
+        let doc = parse_model("/x.js", src);
+        let at = Position::new(1, 15);
+        let r = this_ref_at(&doc, at).unwrap();
+        assert_eq!(r.key, "");
+        assert_eq!(r.kind, ThisRefKind::Member);
+    }
+
+    #[test]
+    fn dashify_normalises_service_names() {
+        assert_eq!(dashify("myApi"), "my-api");
+        assert_eq!(dashify("my-api"), "my-api");
+        assert_eq!(dashify("api"), "api");
+    }
+}
