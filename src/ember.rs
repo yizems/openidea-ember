@@ -620,6 +620,8 @@ pub enum ThisRefKind {
     Set,
     /// `this.send('foo')` / `this.actions.foo`
     Send,
+    /// `{{t "foo.bar"}}` translation key
+    Translation,
 }
 
 #[derive(Clone, Debug)]
@@ -828,10 +830,8 @@ pub trait ProjectAccess {
     fn find_service(&self, name: &str) -> Option<String>;
 }
 
-#[cfg(test)]
 pub struct EmptyProject;
 
-#[cfg(test)]
 impl ProjectAccess for EmptyProject {
     fn read_file(&self, _: &str) -> Option<String> {
         None
@@ -1167,12 +1167,68 @@ pub fn this_members_in_body(
     out
 }
 
-/// Detects `this.foo` / `get this "foo"` inside a Handlebars template.
+/// Handlebars helpers and syntax keywords that are not controller properties.
+const TEMPLATE_KEYWORDS: &[&str] = &[
+    "if", "unless", "each", "with", "let", "else", "as", "in", "eq", "ne", "gt", "gte", "lt", "lte",
+    "and", "or", "not", "get", "set", "action", "outlet", "render", "link-to", "component", "fn",
+    "hash", "array", "yield", "has-block", "has-block-params", "query-params", "true", "false",
+    "null", "undefined", "log", "debugger", "concat", "on", "t", "intl",
+];
+
+fn template_action_ref(tokens: &[Token], src: &str, ti: usize) -> Option<ThisRef> {
+    if ti >= 1 && tokens[ti].kind == TokenKind::Str && tokens[ti - 1].is("action") {
+        return Some(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Send));
+    }
+    if tokens[ti].is("action") && ti + 1 < tokens.len() && tokens[ti + 1].kind == TokenKind::Str {
+        return Some(ThisRef::new(tokens[ti + 1].text.clone(), tokens[ti + 1].at(src), ThisRefKind::Send));
+    }
+    // `{{t "demo.heading"}}` / `{{intl "demo.heading"}}`
+    if ti >= 1 && tokens[ti].kind == TokenKind::Str && matches!(tokens[ti - 1].text.as_str(), "t" | "intl") {
+        return Some(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Translation));
+    }
+    if matches!(tokens[ti].text.as_str(), "t" | "intl")
+        && ti + 1 < tokens.len()
+        && tokens[ti + 1].kind == TokenKind::Str
+    {
+        return Some(ThisRef::new(tokens[ti + 1].text.clone(), tokens[ti + 1].at(src), ThisRefKind::Translation));
+    }
+    None
+}
+
+fn template_bare_ref(tokens: &[Token], src: &str, ti: usize, at_member: bool) -> Option<ThisRef> {
+    if tokens[ti].kind != TokenKind::Ident
+        || tokens[ti].text == "this"
+        || TEMPLATE_KEYWORDS.contains(&tokens[ti].text.as_str())
+        || ti == 0
+        || tokens[ti - 1].is(".")
+        || tokens[ti - 1].is("<")
+        || tokens[ti - 1].is("/")
+        || tokens.get(ti + 1).is_some_and(|t| t.is("(") || t.is("="))
+    {
+        return None;
+    }
+    let base = tokens[ti].text.clone();
+    if at_member
+        && ti + 2 < tokens.len()
+        && tokens[ti + 1].is(".")
+        && tokens[ti + 2].kind == TokenKind::Ident
+    {
+        let member = tokens[ti + 2].text.clone();
+        return Some(ThisRef::new(format!("{base}.{member}"), tokens[ti + 2].at(src), ThisRefKind::Member));
+    }
+    Some(ThisRef::new(base, tokens[ti].at(src), ThisRefKind::Member))
+}
+
+/// Detects `this.foo` / `get this "foo"` / `{{action 'foo'}}` / bare `settings.locale` in a template.
 pub fn template_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
     let offset = text::offset(&doc.text, at)?;
     let ti = token_index_at(&doc.tokens, offset)?;
     let tokens = &doc.tokens;
     let src = &doc.text;
+
+    if let Some(r) = template_action_ref(tokens, src, ti) {
+        return Some(r);
+    }
 
     // `{{get this "foo"}}` / `{{get this.api "foo"}}`
     if tokens[ti].kind == TokenKind::Str && ti >= 2 {
@@ -1207,7 +1263,572 @@ pub fn template_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
         let pos = text::position(src, tokens[ti].raw_end);
         return Some(ThisRef::new("", Range::new(pos, pos), ThisRefKind::Member));
     }
-    None
+    // Bare property paths: `settings.locale`, `{{action 'handleClick'}}` handled above.
+    if ti >= 2
+        && tokens[ti - 1].is(".")
+        && tokens[ti - 2].kind == TokenKind::Ident
+    {
+        if let Some(r) = template_bare_ref(tokens, src, ti - 2, true) {
+            return Some(r);
+        }
+    }
+    template_bare_ref(tokens, src, ti, false)
+}
+
+/// Project-relative path derived from an absolute path (no host calls needed).
+fn rel_path(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    if let Some(i) = p.find("/app/") {
+        p[i + 1..].to_owned()
+    } else if let Some(i) = p.find("node_modules/") {
+        p[i..].to_owned()
+    } else {
+        p.trim_start_matches('/').to_owned()
+    }
+}
+
+/// Logical Ember service name for a service implementation file.
+fn service_scope(path: &str) -> Option<String> {
+    let rel = rel_path(path);
+    if !rel.ends_with(".js") && !rel.ends_with(".ts") {
+        return None;
+    }
+    let (dir, file) = rel.rsplit_once('/')?;
+    if !dir.ends_with("/services") && !dir.ends_with("/services/") && dir != "app/services" && !dir.contains("/services/") {
+        return None;
+    }
+    let stem = file.split('.').next().unwrap_or("");
+    let name = if stem == "service" { dir.rsplit('/').next().unwrap_or("") } else { stem };
+    if name.is_empty() { None } else { Some(format!("service:{}", dashify(name))) }
+}
+
+/// Logical Ember route/component name for template/controller/route/component files.
+fn template_scope(path: &str) -> Option<String> {
+    let rel = rel_path(path);
+    let stem = rel.rsplit('/').next()?.split('.').next().unwrap_or("");
+    let parent = rel.rsplit_once('/').map(|(d, _)| d.rsplit('/').next()).flatten();
+    let name = match stem {
+        "controller" | "route" | "component" | "template" => parent?,
+        "service" | "mixins" | "helper" | "transform" | "adapter" | "model" | "serializer" => return None,
+        other => other,
+    };
+    if name.is_empty() || name == "index" && parent == Some("app") {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Single-pass scan of all `this` references in a JS/TS document, for indexing.
+pub fn index_this_refs(doc: &DocumentModel) -> Vec<ThisRef> {
+    let tokens = &doc.tokens;
+    let src = &doc.text;
+    let mut out = Vec::new();
+    for ti in 0..tokens.len() {
+        // `this.actions.<name>`
+        if ti >= 4
+            && tokens[ti].kind == TokenKind::Ident
+            && tokens[ti - 1].is(".")
+            && tokens[ti - 2].is("actions")
+            && tokens[ti - 3].is(".")
+            && tokens[ti - 4].is("this")
+        {
+            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Send));
+            continue;
+        }
+        // `this.<method>('key')`
+        if ti >= 4
+            && tokens[ti].kind == TokenKind::Str
+            && tokens[ti - 1].is("(")
+            && tokens[ti - 2].kind == TokenKind::Ident
+            && tokens[ti - 3].is(".")
+            && tokens[ti - 4].is("this")
+        {
+            let method = tokens[ti - 2].text.as_str();
+            let kind = if GET_METHODS.contains(&method) {
+                ThisRefKind::Get
+            } else if SET_METHODS.contains(&method) {
+                ThisRefKind::Set
+            } else if SEND_METHODS.contains(&method) {
+                ThisRefKind::Send
+            } else {
+                continue;
+            };
+            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), kind));
+            continue;
+        }
+        // `get(this, 'key')` / `set(this, 'key', …)`
+        if ti >= 4
+            && tokens[ti].kind == TokenKind::Str
+            && tokens[ti - 1].is(",")
+            && tokens[ti - 2].is("this")
+            && tokens[ti - 3].is("(")
+            && tokens[ti - 4].kind == TokenKind::Ident
+            && matches!(tokens[ti - 4].text.as_str(), "get" | "set")
+        {
+            let kind = if tokens[ti - 4].is("get") { ThisRefKind::Get } else { ThisRefKind::Set };
+            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), kind));
+            continue;
+        }
+        // `this.get('api').fetchUser()` / `get(this, 'api').fetchUser()`
+        if ti >= 2
+            && tokens[ti].kind == TokenKind::Ident
+            && tokens[ti - 1].is(".")
+            && tokens[ti - 2].kind == TokenKind::Str
+        {
+            let str_idx = ti - 2;
+            let chained = (str_idx >= 5
+                && tokens[str_idx + 1].is(")")
+                && tokens[str_idx - 1].is("(")
+                && tokens[str_idx - 2].kind == TokenKind::Ident
+                && tokens[str_idx - 3].is(".")
+                && tokens[str_idx - 4].is("this")
+                && GET_METHODS.contains(&tokens[str_idx - 2].text.as_str()))
+                || (str_idx >= 4
+                    && tokens[str_idx + 1].is(")")
+                    && tokens[str_idx - 1].is(",")
+                    && tokens[str_idx - 2].is("this")
+                    && tokens[str_idx - 3].is("(")
+                    && tokens[str_idx - 4].is("get"));
+            if chained {
+                out.push(
+                    ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member)
+                        .with_receiver(tokens[str_idx].text.clone()),
+                );
+                continue;
+            }
+        }
+        // `this.<field>.<member>`
+        if ti >= 4
+            && tokens[ti].kind == TokenKind::Ident
+            && tokens[ti - 1].is(".")
+            && tokens[ti - 2].kind == TokenKind::Ident
+            && tokens[ti - 3].is(".")
+            && tokens[ti - 4].is("this")
+        {
+            out.push(
+                ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member)
+                    .with_receiver(tokens[ti - 2].text.clone()),
+            );
+            continue;
+        }
+        // `this.<name>`
+        if ti >= 2
+            && tokens[ti].kind == TokenKind::Ident
+            && tokens[ti - 1].is(".")
+            && tokens[ti - 2].is("this")
+        {
+            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member));
+        }
+    }
+    out
+}
+
+/// Single-pass scan of `this` references in a Handlebars template.
+pub fn template_refs(doc: &DocumentModel) -> Vec<ThisRef> {
+    let tokens = &doc.tokens;
+    let src = &doc.text;
+    let mut out = Vec::new();
+    for ti in 0..tokens.len() {
+        if let Some(r) = template_action_ref(tokens, src, ti) {
+            out.push(r);
+        }
+        if tokens[ti].kind == TokenKind::Str && ti >= 2 {
+            let base = tokens[ti].text.clone();
+            if tokens[ti - 1].is("this") {
+                out.push(ThisRef::new(base, tokens[ti].at(src), ThisRefKind::Get));
+                continue;
+            }
+            if ti >= 4
+                && tokens[ti - 1].is(".")
+                && tokens[ti - 2].kind == TokenKind::Ident
+                && tokens[ti - 3].is(".")
+                && tokens[ti - 4].is("this")
+            {
+                out.push(
+                    ThisRef::new(base, tokens[ti].at(src), ThisRefKind::Get)
+                        .with_receiver(tokens[ti - 2].text.clone()),
+                );
+                continue;
+            }
+        }
+        if ti >= 4
+            && tokens[ti].kind == TokenKind::Ident
+            && tokens[ti - 1].is(".")
+            && tokens[ti - 2].kind == TokenKind::Ident
+            && tokens[ti - 3].is(".")
+            && tokens[ti - 4].is("this")
+        {
+            out.push(
+                ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member)
+                    .with_receiver(tokens[ti - 2].text.clone()),
+            );
+            continue;
+        }
+        if ti >= 2
+            && tokens[ti].kind == TokenKind::Ident
+            && tokens[ti - 1].is(".")
+            && tokens[ti - 2].is("this")
+        {
+            out.push(ThisRef::new(tokens[ti].text.clone(), tokens[ti].at(src), ThisRefKind::Member));
+        }
+        if ti >= 2 && tokens[ti - 1].is(".") && tokens[ti - 2].kind == TokenKind::Ident {
+            if let Some(r) = template_bare_ref(tokens, src, ti - 2, true) {
+                out.push(r);
+            }
+        }
+        if let Some(r) = template_bare_ref(tokens, src, ti, false) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn collect_json_keys(prefix: &str, value: &serde_json::Value, out: &mut Vec<String>) {
+    if let Some(map) = value.as_object() {
+        for (k, v) in map {
+            let full = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+            if v.is_object() {
+                out.push(full.clone());
+                collect_json_keys(&full, v, out);
+            } else {
+                out.push(full);
+            }
+        }
+    }
+}
+
+fn parse_yaml_key(line: &str) -> Option<String> {
+    let colon = line.find(':')?;
+    let raw = line[..colon].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(raw.trim_matches('"').trim_matches('\'').to_owned())
+}
+
+/// Extracts dotted translation keys and the exact range of the final key segment.
+pub fn translation_keys(path: &str, text: &str) -> Vec<(String, Range)> {
+    let mut out = Vec::new();
+    if path.ends_with(".json") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+            let mut keys = Vec::new();
+            collect_json_keys("", &value, &mut keys);
+            for key in keys {
+                let leaf = key.rsplit('.').next().unwrap_or("");
+                let needle = format!("\"{leaf}\"");
+                let range = text
+                    .lines()
+                    .enumerate()
+                    .find_map(|(line_no, line)| {
+                        let at = line.find(&needle)?;
+                        let offset = text.lines().take(line_no).map(|l| l.len() + 1).sum::<usize>() + at + 1;
+                        Some(Range::new(
+                            text::position(text, offset),
+                            text::position(text, offset + leaf.len()),
+                        ))
+                    })
+                    .unwrap_or_default();
+                out.push((key, range));
+            }
+        }
+        return out;
+    }
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    for (line_no, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        let Some(key) = parse_yaml_key(trimmed) else { continue };
+        while stack.last().is_some_and(|(i, _)| *i >= indent) {
+            stack.pop();
+        }
+        stack.push((indent, key.clone()));
+        let full = stack.iter().map(|(_, k)| k.as_str()).collect::<Vec<_>>().join(".");
+        let start = text.lines().take(line_no).map(|l| l.len() + 1).sum::<usize>() + indent;
+        let range = Range::new(text::position(text, start), text::position(text, start + key.len()));
+        out.push((full, range));
+    }
+    out
+}
+
+/// Extracts `.class` selectors from CSS/SCSS/LESS files with exact name ranges.
+pub fn css_classes(path: &str, text: &str) -> Vec<(String, Range)> {
+    if !(path.ends_with(".css") || path.ends_with(".scss") || path.ends_with(".less")) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_comment = false;
+    let mut selector_start = true;
+    while i < bytes.len() {
+        if in_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                in_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            in_comment = true;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            selector_start = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' || bytes[i] == b';' {
+            selector_start = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !selector_start {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'.' && i + 1 < bytes.len() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            if end > start && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_') {
+                let name = &text[start..end];
+                out.push((
+                    name.to_owned(),
+                    Range::new(text::position(text, start), text::position(text, end)),
+                ));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Individual class names in a template's `class="..."` (and dynamic `class={{…}}`) attributes.
+pub fn template_class_refs(doc: &DocumentModel) -> Vec<(String, Range)> {
+    let tokens = &doc.tokens;
+    let src = &doc.text;
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        if tokens[i].kind != TokenKind::Ident || tokens[i].text != "class" {
+            continue;
+        }
+        if i + 1 >= tokens.len() || !tokens[i + 1].is("=") {
+            continue;
+        }
+        let mut j = i + 2;
+        while j < tokens.len() && !tokens[j].is(">") {
+            if tokens[j].kind == TokenKind::Str {
+                let base = tokens[j].start;
+                let content = &tokens[j].text;
+                let mut start = 0usize;
+                for (idx, ch) in content.char_indices() {
+                    if ch.is_whitespace() {
+                        if idx > start {
+                            let name = &content[start..idx];
+                            out.push((
+                                name.to_owned(),
+                                Range::new(text::position(src, base + start), text::position(src, base + idx)),
+                            ));
+                        }
+                        start = idx + ch.len_utf8();
+                    }
+                }
+                if start < content.len() {
+                    let name = &content[start..];
+                    out.push((
+                        name.to_owned(),
+                        Range::new(text::position(src, base + start), text::position(src, base + content.len())),
+                    ));
+                }
+            }
+            j += 1;
+        }
+    }
+    out
+}
+
+/// Class name under `at` inside a template `class` attribute, if any.
+pub fn template_class_at(doc: &DocumentModel, at: Position) -> Option<(String, Range)> {
+    let offset = text::offset(&doc.text, at)?;
+    template_class_refs(doc)
+        .into_iter()
+        .find(|(_, r)| {
+            text::offset(&doc.text, r.start).is_some_and(|start| {
+                text::offset(&doc.text, r.end).is_some_and(|end| start <= offset && offset <= end)
+            })
+        })
+}
+
+/// Builds definition and reference anchors for the IDE's cross-file index.
+/// Returns `(definitions, references)` as `(key, range)` pairs.
+/// Files above this size (e.g. minified bundles) are skipped to stay within the
+/// host's per-call CPU fuel budget.
+pub const MAX_INDEX_BYTES: usize = 256 * 1024;
+pub const MAX_INDEX_TOKENS: usize = 20_000;
+
+pub fn index_edges(path: &str, text: &str) -> (Vec<(String, Range)>, Vec<(String, Range)>) {
+    if text.len() > MAX_INDEX_BYTES
+        || text
+            .bytes()
+            .filter(|b| matches!(b, b'(' | b'{' | b'[' | b'.'))
+            .count()
+            > MAX_INDEX_TOKENS
+    {
+        return (Vec::new(), Vec::new());
+    }
+    let rel = rel_path(path);
+    let in_source = rel.starts_with("app/")
+        || rel.starts_with("addon/")
+        || rel.starts_with("tests/")
+        || rel.starts_with("translations/")
+        || (rel.starts_with("node_modules/")
+            && (rel.contains("/addon/services/") || rel.contains("/app/services/")));
+    if !in_source {
+        return (Vec::new(), Vec::new());
+    }
+    let mut defs = Vec::new();
+    let mut refs = Vec::new();
+    if (rel.starts_with("translations/") || rel.starts_with("app/translations/"))
+        && (rel.ends_with(".yaml") || rel.ends_with(".yml") || rel.ends_with(".json"))
+    {
+        for (key, range) in translation_keys(path, text) {
+            defs.push((format!("ember#translation#{key}"), range));
+        }
+        return (defs, refs);
+    }
+    if path.ends_with(".css") || path.ends_with(".scss") || path.ends_with(".less") {
+        for (name, range) in css_classes(path, text) {
+            defs.push((format!("ember#css#{name}"), range));
+        }
+        return (defs, refs);
+    }
+    let local = format!("local:{rel}");
+    let svc = service_scope(path);
+    let tpl = template_scope(path);
+    let is_template = rel.ends_with(".hbs") || rel.ends_with(".handlebars");
+    let model = parse_model(path, text);
+    if model.tokens.len() > MAX_INDEX_TOKENS {
+        return (Vec::new(), Vec::new());
+    }
+
+    if is_template {
+        let Some(logical) = tpl else { return (defs, refs) };
+        for r in template_refs(&model) {
+            if r.key.is_empty() {
+                continue;
+            }
+            let range = r.completion_range;
+            if r.kind == ThisRefKind::Translation {
+                refs.push((format!("ember#translation#{}", r.key), range));
+                continue;
+            }
+            if r.kind == ThisRefKind::Send {
+                refs.push((format!("ember#template:{logical}#actions#{}", r.key), range));
+                refs.push((format!("ember#template:{logical}#{}", r.key), range));
+                continue;
+            }
+            let key = if let Some(base) = &r.receiver {
+                format!("ember#service:{}#{}", dashify(base), r.key)
+            } else if let Some((base, member)) = r.key.split_once('.') {
+                let base_start = range.start.character.saturating_sub((member.len() + 1) as u32);
+                let base_range = Range::new(Position::new(range.start.line, base_start), range.start);
+                refs.push((format!("ember#template:{logical}#{base}"), base_range));
+                format!("ember#service:{}#{}", dashify(base), member)
+            } else {
+                format!("ember#template:{logical}#{}", r.key)
+            };
+            refs.push((key, range));
+        }
+        for (name, range) in template_class_refs(&model) {
+            refs.push((format!("ember#css#{name}"), range));
+        }
+        return (defs, refs);
+    }
+
+    for body in &model.bodies {
+        for m in &body.members {
+            let member_key = if m.kind == MemberKind::Action {
+                format!("actions#{}", m.name)
+            } else {
+                m.name.clone()
+            };
+            defs.push((format!("ember#{local}#{member_key}"), m.range));
+            for n in &m.nested {
+                defs.push((format!("ember#{local}#{}.{}", m.name, n.name), n.range));
+            }
+            if let Some(scope) = &svc {
+                defs.push((format!("ember#{scope}#{member_key}"), m.range));
+                for n in &m.nested {
+                    defs.push((format!("ember#{scope}#{}.{}", m.name, n.name), n.range));
+                }
+            }
+            if let Some(logical) = &tpl {
+                defs.push((format!("ember#template:{logical}#{}", m.name), m.range));
+                if m.kind == MemberKind::Action {
+                    defs.push((format!("ember#template:{logical}#actions#{}", m.name), m.range));
+                }
+                for n in &m.nested {
+                    defs.push((format!("ember#template:{logical}#{}.{}", m.name, n.name), n.range));
+                }
+            }
+        }
+    }
+
+    let body = model.bodies.iter().max_by_key(|b| b.start);
+    let current = body
+        .map(|b| collect_members(&model, b, &EmptyProject, "", &mut HashSet::new(), 0))
+        .unwrap_or_default();
+    for r in index_this_refs(&model) {
+        if r.key.is_empty() {
+            continue;
+        }
+        let range = r.completion_range;
+        let first = r.key.split('.').next().unwrap_or("");
+        let base_member = current.iter().find(|m| m.name == first);
+
+        let key = if r.kind == ThisRefKind::Send {
+            format!("ember#{local}#actions#{first}")
+        } else if let Some(base) = &r.receiver {
+            match current.iter().find(|m| m.name == *base) {
+                Some(m) if m.kind == MemberKind::Service => {
+                    let name = m.service_name.as_deref().unwrap_or(base);
+                    format!("ember#service:{}#{}", dashify(name), r.key)
+                }
+                _ => format!("ember#{local}#{base}.{}", r.key),
+            }
+        } else if r.key.contains('.') {
+            match base_member {
+                Some(m) if m.kind == MemberKind::Service => {
+                    let name = m.service_name.as_deref().unwrap_or(first);
+                    let rest = &r.key[first.len() + 1..];
+                    format!("ember#service:{}#{}", dashify(name), rest)
+                }
+                _ => format!("ember#{local}#{}", r.key),
+            }
+        } else {
+            format!("ember#{local}#{first}")
+        };
+        refs.push((key, range));
+    }
+    (defs, refs)
 }
 
 /// Candidate backing JS/TS files for a classic Ember template path.
@@ -1625,6 +2246,159 @@ export default Component.extend({
         assert_eq!(r.key, "");
         let candidates = template_backing_candidates("/app/app/templates/demo.hbs", "/app");
         assert_eq!(candidates[0], "/app/app/controllers/demo.js");
+    }
+
+    #[test]
+    fn index_edges_link_definitions_and_this_references() {
+        let src = r#"import Component from '@ember/component';
+export default Component.extend({
+  title: 'Hello',
+  api: service(),
+  config: { apiUrl: '/api' },
+  actions: { save() {} },
+  load() { this.title; },
+  run() {
+    this.load();
+    this.get('config.apiUrl');
+    this.api.fetchUser();
+    this.get('api.fetchUser');
+    this.send('save');
+  }
+});
+"#;
+        let (defs, refs) = index_edges("/project/app/components/demo.js", src);
+        let has_def = |key: &str| defs.iter().any(|(k, _)| k == key);
+        let has_ref = |key: &str| refs.iter().any(|(k, _)| k == key);
+        assert!(has_def("ember#local:app/components/demo.js#load"));
+        assert!(has_ref("ember#local:app/components/demo.js#load"));
+        assert!(has_def("ember#local:app/components/demo.js#config.apiUrl"));
+        assert!(has_ref("ember#local:app/components/demo.js#config.apiUrl"));
+        assert!(has_def("ember#local:app/components/demo.js#actions#save"));
+        assert!(has_ref("ember#local:app/components/demo.js#actions#save"));
+        assert!(has_ref("ember#service:api#fetchUser"));
+        assert!(has_ref("ember#service:api#fetchUser"));
+        // Anchors cover exactly the name, not quotes or dots.
+        for (_, range) in &refs {
+            assert_eq!(range.start.line, range.end.line);
+            assert!(range.end.character > range.start.character);
+        }
+    }
+
+    #[test]
+    fn index_edges_link_service_and_template_definitions() {
+        let svc = "import Service from '@ember/service';\nexport default Service.extend({\n  locale: null,\n  fetchUser() {}\n});\n";
+        let (defs, _) = index_edges("/project/app/services/translations.js", svc);
+        assert!(defs.iter().any(|(k, _)| k == "ember#service:translations#locale"));
+        assert!(defs.iter().any(|(k, _)| k == "ember#service:translations#fetchUser"));
+
+        let ctrl = "export default Controller.extend({\n  title: 'Hello',\n  translations: service()\n});\n";
+        let (cdefs, _) = index_edges("/project/app/controllers/demo.js", ctrl);
+        assert!(cdefs.iter().any(|(k, _)| k == "ember#template:demo#title"));
+
+        let tpl = "<div>{{this.title}}</div>\n{{this.translations.locale}}\n";
+        let (_, trefs) = index_edges("/project/app/templates/demo.hbs", tpl);
+        assert!(trefs.iter().any(|(k, _)| k == "ember#template:demo#title"));
+        assert!(trefs.iter().any(|(k, _)| k == "ember#service:translations#locale"));
+    }
+
+    #[test]
+    fn template_action_and_bare_service_path() {
+        const TPL: &str = "<button {{action 'handleClick'}}>Run</button>\n{{#if (eq settings.locale 'XX')}}ok{{/if}}\n";
+        const CTRL: &str = "export default Controller.extend({\n  settings: service(),\n  actions: {\n    handleClick() {}\n  }\n});\n";
+        const SETTINGS_SVC: &str = "export default Service.extend({\n  locale: null\n});\n";
+        struct Demo;
+        impl ProjectAccess for Demo {
+            fn read_file(&self, path: &str) -> Option<String> {
+                (path == "/app/services/settings.js").then(|| SETTINGS_SVC.to_owned())
+            }
+            fn find_service(&self, name: &str) -> Option<String> {
+                (name == "settings").then(|| "/app/services/settings.js".to_owned())
+            }
+        }
+        let tpl_doc = parse_model("/app/app/templates/demo/page.hbs", TPL);
+        let ctrl = parse_model("/app/app/controllers/demo/page.js", CTRL);
+        let body = ctrl.bodies.first().unwrap();
+
+        let at = caret_in(TPL, "action 'handleClick'", "action '".len() + 1);
+        let r = template_ref_at(&tpl_doc, at).unwrap();
+        assert_eq!(r.key, "handleClick");
+        assert_eq!(r.kind, ThisRefKind::Send);
+        let got = resolve_in_body(&ctrl, body, &r, &Demo, "/app").unwrap();
+        assert_eq!(got.location.range.start.line, 3);
+
+        let at = caret_in(TPL, "settings.locale", 1);
+        let r = template_ref_at(&tpl_doc, at).unwrap();
+        assert_eq!(r.key, "settings");
+        let got = resolve_in_body(&ctrl, body, &r, &Demo, "/app").unwrap();
+        assert_eq!(got.location.path, "/app/services/settings.js");
+
+        let at = caret_in(TPL, "settings.locale", "settings.".len() + 1);
+        let r = template_ref_at(&tpl_doc, at).unwrap();
+        assert_eq!(r.key, "settings.locale");
+        let got = resolve_in_body(&ctrl, body, &r, &Demo, "/app").unwrap();
+        assert_eq!(got.location.path, "/app/services/settings.js");
+        assert_eq!(got.location.range.start.line, 1);
+
+        let (cdefs, _) = index_edges("/app/app/controllers/demo/page.js", CTRL);
+        assert!(cdefs.iter().any(|(k, _)| k == "ember#template:page#actions#handleClick"));
+        assert!(cdefs.iter().any(|(k, _)| k == "ember#template:page#settings"));
+        let (_, trefs) = index_edges("/app/app/templates/demo/page.hbs", TPL);
+        assert!(trefs.iter().any(|(k, _)| k == "ember#template:page#actions#handleClick"));
+        assert!(trefs.iter().any(|(k, _)| k == "ember#template:page#settings"));
+        assert!(trefs.iter().any(|(k, _)| k == "ember#service:settings#locale"));
+    }
+
+    #[test]
+    fn translation_helper_navigation_and_index() {
+        let yaml = "demo:\n  heading: Hello\n  body: Text\nother:\n  label: Bye\n";
+        let tpl = "<h1 @title={{t \"demo.heading\"}}>Hi</h1>\n";
+        let doc = parse_model("/app/app/templates/demo/page.hbs", tpl);
+        let at = caret_in(tpl, "t \"demo.heading\"", "t \"".len() + 1);
+        let r = template_ref_at(&doc, at).unwrap();
+        assert_eq!(r.key, "demo.heading");
+        assert_eq!(r.kind, ThisRefKind::Translation);
+
+        let keys = translation_keys("/app/translations/en.yaml", yaml);
+        let found = keys.iter().find(|(k, _)| k == "demo.heading").unwrap();
+        assert_eq!(found.1.start.line, 1);
+        assert_eq!(found.1.start.character, 2);
+        assert_eq!(found.1.end.character, 9);
+
+        let (defs, _) = index_edges("/app/translations/en.yaml", yaml);
+        assert!(defs.iter().any(|(k, _)| k == "ember#translation#demo.heading"));
+        let (_, refs) = index_edges("/app/app/templates/demo/page.hbs", tpl);
+        assert!(refs.iter().any(|(k, _)| k == "ember#translation#demo.heading"));
+
+        let json = "{\"demo\": {\"heading\": \"Hello\"}}";
+        let jkeys = translation_keys("/app/translations/en.json", json);
+        assert!(jkeys.iter().any(|(k, r)| k == "demo.heading" && r.start.line == 0));
+    }
+
+    #[test]
+    fn template_class_navigation_and_index() {
+        let css = ".demo-group {\n  color: red;\n}\n.contact-numbers { display: flex; }\n";
+        let tpl = "<div class=\"demo-group contact-numbers\">\n  <span class={{if this.isPhone \"contact-numbers\"}}>x</span>\n</div>\n";
+        let doc = parse_model("/app/app/templates/demo/page.hbs", tpl);
+        let at = caret_in(tpl, "class=\"demo-group", "class=\"demo-".len() + 1);
+        let (name, range) = template_class_at(&doc, at).unwrap();
+        assert_eq!(name, "demo-group");
+        assert_eq!(range.start.line, 0);
+
+        let classes = css_classes("/app/app/styles/app.css", css);
+        assert!(classes.iter().any(|(n, r)| n == "demo-group" && r.start.line == 0));
+        let (defs, _) = index_edges("/app/app/styles/app.css", css);
+        assert!(defs.iter().any(|(k, _)| k == "ember#css#demo-group"));
+        let (_, refs) = index_edges("/app/app/templates/demo/page.hbs", tpl);
+        assert!(refs.iter().any(|(k, _)| k == "ember#css#demo-group"));
+        assert!(refs.iter().any(|(k, _)| k == "ember#css#contact-numbers"));
+    }
+
+    #[test]
+    fn oversized_documents_are_skipped() {
+        let huge = "x".repeat(MAX_INDEX_BYTES + 1);
+        assert_eq!(index_edges("/app/app/components/huge.js", &huge), (Vec::new(), Vec::new()));
+        let dense = "(".repeat(MAX_INDEX_TOKENS + 1);
+        assert_eq!(index_edges("/app/app/components/dense.js", &dense), (Vec::new(), Vec::new()));
     }
 
     #[test]

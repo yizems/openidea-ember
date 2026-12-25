@@ -1,9 +1,9 @@
 id = "local.openidea-ember"
 name = "Ember.js"
-version = "0.2.1"
-description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), plus Ember-aware Go to Definition, completion and hover for `this` in classic extend() and native classes, injected services, mixins, templates, nested paths and addon services in node_modules."
+version = "0.2.2"
+description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), plus Ember-aware Go to Definition, completion, hover and usage indexing for `this` in classic extend() and native classes, injected services, mixins, template actions, translations, CSS classes and addon services in node_modules."
 authors = ["OpenIDEA user"]
-change-notes = "0.2.1 — replace the API 1.26 call-budget host import with a local elapsed-time guard for compatibility with older IDE plugin hosts."
+change-notes = "0.2.2 — document indexer for Find Usages, template action/bare paths, translation keys, CSS classes, and CPU budget guards."
 license = "MIT"
 categories = ["languages", "frameworks"]
 engines.openidea = "^1.24"
@@ -54,6 +54,11 @@ install-hint = "npm i -g @ember-tooling/ember-language-server"
 [[contributes.providers]]
 kinds = ["definition", "completion", "hover"]
 languages = ["javascript", "typescript", "glimmer", "handlebars"]
+
+# Ember `this` calls are dynamic strings/property accesses invisible to tsserver;
+# publish definition/reference edges so Find Usages and Code Vision work.
+[[contributes.documentIndexers]]
+extensions = ["js", "ts", "gjs", "gts", "hbs", "handlebars", "yaml", "yml", "json", "css", "scss", "less"]
 
 [[contributes.commands]]
 id = "clear-cache"

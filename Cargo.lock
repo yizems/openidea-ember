@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-ember"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "openidea-plugin",
  "serde_json",

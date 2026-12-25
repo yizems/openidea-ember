@@ -12,8 +12,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use openidea_plugin::hover::{Hover, HoverProvider};
+use openidea_plugin::indexing::{Anchor, Document as IndexDocument, DocumentIndexer, Edges};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, Providers};
-use openidea_plugin::{Error, Event, Invocation, Location, Plugin, Position, host, register_plugin, text};
+use openidea_plugin::{Error, Event, Invocation, Location, Plugin, Position, Range, host, register_plugin, text};
 
 mod ember;
 use ember::{DocumentModel, MemberKind, ProjectAccess, ThisRefKind, parse_model, this_ref_at};
@@ -23,6 +24,8 @@ type FileCache = HashMap<String, Option<String>>;
 type ServiceCache = Option<(String, Vec<String>)>;
 type AddonDepsCache = Option<(String, Vec<String>, String)>;
 type AddonServiceCache = Option<(String, HashMap<String, Option<String>>)>;
+type TranslationCache = Option<(String, Vec<(String, String)>)>;
+type CssCache = Option<(String, Vec<(String, String)>)>;
 
 /// Cap probes for a single missing service so the ~50 ms provider budget is respected.
 const MAX_ADDON_PROBES: usize = 320;
@@ -34,6 +37,8 @@ struct EmberPlugin {
     services: RefCell<ServiceCache>,
     deps: RefCell<AddonDepsCache>,
     addon_services: RefCell<AddonServiceCache>,
+    translations: RefCell<TranslationCache>,
+    css: RefCell<CssCache>,
 }
 
 impl EmberPlugin {
@@ -47,7 +52,17 @@ impl EmberPlugin {
         {
             return model.clone();
         }
-        let model = Rc::new(parse_model(&doc.path, &doc.text));
+        let model = if doc.text.len() > ember::MAX_INDEX_BYTES {
+            Rc::new(DocumentModel {
+                path: doc.path.clone(),
+                text: String::new(),
+                tokens: Vec::new(),
+                bodies: Vec::new(),
+                imports: Vec::new(),
+            })
+        } else {
+            Rc::new(parse_model(&doc.path, &doc.text))
+        };
         cache.insert(doc.path.clone(), (doc.version, model.clone()));
         model
     }
@@ -92,6 +107,23 @@ impl EmberPlugin {
         let offset = text::offset(&doc.text, at)?;
         let body = model.body_at(offset)?.clone();
         Some((model, body, r, project))
+    }
+
+    fn translation_ref(&self, doc: &Document, at: Position) -> Option<ember::ThisRef> {
+        if doc.language != "handlebars" && !doc.path.ends_with(".hbs") && !doc.path.ends_with(".handlebars") {
+            return None;
+        }
+        let tpl = self.model(doc);
+        let r = ember::template_ref_at(&tpl, at)?;
+        (r.kind == ThisRefKind::Translation).then_some(r)
+    }
+
+    fn class_ref(&self, doc: &Document, at: Position) -> Option<(String, Range)> {
+        if doc.language != "handlebars" && !doc.path.ends_with(".hbs") && !doc.path.ends_with(".handlebars") {
+            return None;
+        }
+        let tpl = self.model(doc);
+        ember::template_class_at(&tpl, at)
     }
 }
 
@@ -228,6 +260,106 @@ impl HostProject<'_> {
         }
         found
     }
+
+    /// Translation files discovered from the IDE's project index, cached per root.
+    fn translation_files(&self) -> Vec<(String, String)> {
+        let root = self.root.clone();
+        if let Some((cached_root, files)) = self.plugin.translations.borrow().as_ref()
+            && cached_root == &root
+        {
+            return files.clone();
+        }
+        let Some(project) = &self.project else { return Vec::new() };
+        let mut paths = Vec::new();
+        for glob in ["translations/**/*", "app/translations/**/*"] {
+            paths.extend(project.find_files(glob, 256).unwrap_or_default());
+        }
+        let mut files = Vec::new();
+        for path in paths {
+            if !(path.ends_with(".yaml") || path.ends_with(".yml") || path.ends_with(".json")) {
+                continue;
+            }
+            if let Some(text) = self.read_file(&path) {
+                files.push((path, text));
+            }
+        }
+        *self.plugin.translations.borrow_mut() = Some((root, files.clone()));
+        files
+    }
+
+    fn find_translation(&self, key: &str) -> Option<(String, Range)> {
+        let files = self.translation_files();
+        let is_english = |path: &str| {
+            let lower = path.to_ascii_lowercase();
+            lower.contains("/en.") || lower.contains("/en-") || lower.contains("/en_") || lower.contains("/en/")
+        };
+        for (path, text) in files.iter().filter(|(p, _)| is_english(p)).chain(files.iter()) {
+            if let Some((_, range)) = ember::translation_keys(path, text).into_iter().find(|(k, _)| k == key) {
+                return Some((path.clone(), range));
+            }
+        }
+        None
+    }
+
+    fn all_translation_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (path, text) in self.translation_files() {
+            for (key, _) in ember::translation_keys(&path, &text) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys.sort();
+        keys
+    }
+
+    fn css_files(&self) -> Vec<(String, String)> {
+        let root = self.root.clone();
+        if let Some((cached_root, files)) = self.plugin.css.borrow().as_ref()
+            && cached_root == &root
+        {
+            return files.clone();
+        }
+        let Some(project) = &self.project else { return Vec::new() };
+        let mut paths = Vec::new();
+        for glob in ["app/styles/**/*", "styles/**/*"] {
+            paths.extend(project.find_files(glob, 512).unwrap_or_default());
+        }
+        let mut files = Vec::new();
+        for path in paths {
+            if !(path.ends_with(".css") || path.ends_with(".scss") || path.ends_with(".less")) {
+                continue;
+            }
+            if let Some(text) = self.read_file(&path) {
+                files.push((path, text));
+            }
+        }
+        *self.plugin.css.borrow_mut() = Some((root, files.clone()));
+        files
+    }
+
+    fn find_css_class(&self, name: &str) -> Option<(String, Range)> {
+        for (path, text) in self.css_files() {
+            if let Some((_, range)) = ember::css_classes(&path, &text).into_iter().find(|(n, _)| n == name) {
+                return Some((path, range));
+            }
+        }
+        None
+    }
+
+    fn all_css_classes(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (path, text) in self.css_files() {
+            for (name, _) in ember::css_classes(&path, &text) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        names
+    }
 }
 
 impl ProjectAccess for HostProject<'_> {
@@ -311,6 +443,8 @@ impl EmberPlugin {
         self.services.borrow_mut().take();
         self.deps.borrow_mut().take();
         self.addon_services.borrow_mut().take();
+        self.translations.borrow_mut().take();
+        self.css.borrow_mut().take();
     }
 
     /// Drops cached documents for changed paths and cross-file caches when
@@ -333,12 +467,32 @@ impl EmberPlugin {
             if changed.iter().any(|p| p.ends_with("package.json")) {
                 self.deps.borrow_mut().take();
             }
+            if changed.iter().any(|p| p.contains("translations/") && (p.ends_with(".yaml") || p.ends_with(".yml") || p.ends_with(".json"))) {
+                self.translations.borrow_mut().take();
+            }
+            if changed.iter().any(|p| p.ends_with(".css") || p.ends_with(".scss") || p.ends_with(".less")) {
+                self.css.borrow_mut().take();
+            }
         }
     }
 }
 
 impl Providers for EmberPlugin {
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        if let Some((name, _)) = self.class_ref(doc, at) {
+            let project = self.host_project();
+            return project
+                .find_css_class(&name)
+                .map(|(path, range)| vec![Location { path, range }])
+                .unwrap_or_default();
+        }
+        if let Some(r) = self.translation_ref(doc, at) {
+            let project = self.host_project();
+            return project
+                .find_translation(&r.key)
+                .map(|(path, range)| vec![Location { path, range }])
+                .unwrap_or_default();
+        }
         let Some((model, body, r, project)) = self.lookup(doc, at) else { return Vec::new() };
         if r.key.is_empty() {
             return Vec::new();
@@ -350,6 +504,34 @@ impl Providers for EmberPlugin {
     }
 
     fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        if let Some((name, range)) = self.class_ref(doc, at) {
+            let project = self.host_project();
+            return project
+                .all_css_classes()
+                .into_iter()
+                .filter(|candidate| candidate.starts_with(&name))
+                .map(|candidate| {
+                    let mut item = CompletionItem::new(&candidate, CompletionKind::Color);
+                    item.replace = Some(range);
+                    item.detail = Some("CSS class".into());
+                    item
+                })
+                .collect();
+        }
+        if let Some(r) = self.translation_ref(doc, at) {
+            let project = self.host_project();
+            return project
+                .all_translation_keys()
+                .into_iter()
+                .filter(|key| key.starts_with(&r.key))
+                .map(|key| {
+                    let mut item = CompletionItem::new(&key, CompletionKind::Value);
+                    item.replace = Some(r.completion_range);
+                    item.detail = Some("translation".into());
+                    item
+                })
+                .collect();
+        }
         let Some((model, body, r, project)) = self.lookup(doc, at) else { return Vec::new() };
         let root = project.root.clone();
         let members = ember::this_members_in_body(&model, &body, Some(&r), &project, &root);
@@ -378,6 +560,16 @@ impl Providers for EmberPlugin {
 
 impl HoverProvider for EmberPlugin {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
+        if let Some((name, range)) = self.class_ref(doc, at) {
+            let project = self.host_project();
+            let (path, _) = project.find_css_class(&name)?;
+            return Some(Hover::new(format!("**{}** · CSS class in `{}`", name, path)).range(range));
+        }
+        if let Some(r) = self.translation_ref(doc, at) {
+            let project = self.host_project();
+            let (path, _) = project.find_translation(&r.key)?;
+            return Some(Hover::new(format!("**{}** · translation in `{}`", r.key, path)).range(r.range));
+        }
         let (model, body, r, project) = self.lookup(doc, at)?;
         if r.key.is_empty() {
             return None;
@@ -397,7 +589,19 @@ fn completion_kind(kind: MemberKind) -> CompletionKind {
     }
 }
 
-register_plugin!(EmberPlugin, providers, hover);
+impl DocumentIndexer for EmberPlugin {
+    fn index(&mut self, doc: &IndexDocument) -> Edges {
+        let (defs, refs) = ember::index_edges(&doc.path, &doc.text);
+        Edges {
+            definitions: defs.into_iter().map(|(key, range)| Anchor { key, range }).collect(),
+            references: refs.into_iter().map(|(key, range)| Anchor { key, range }).collect(),
+            aliases: Vec::new(),
+            markers: Vec::new(),
+        }
+    }
+}
+
+register_plugin!(EmberPlugin, providers, hover, indexing);
 
 #[cfg(test)]
 mod tests {
@@ -623,6 +827,44 @@ export default Component.extend({
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(labels.contains(&"title"), "{labels:?}");
         assert!(labels.contains(&"count"), "{labels:?}");
+    }
+
+    #[test]
+    fn translation_helper_resolves_to_yaml_with_mock_host() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/app"));
+        host.add_file("/app/translations/en.yaml", "demo:\n  heading: Hello\n");
+        let tpl = "<h1 @title={{t \"demo.heading\"}}>Hi</h1>\n";
+        host.open_editor("/app/app/templates/demo/page.hbs", "handlebars", tpl, &[]);
+        let doc = host.provider_document().unwrap();
+        let mut plugin = EmberPlugin::default();
+        let at = text::position(tpl, tpl.find("t \"demo.heading\"").unwrap() + "t \"".len() + 1);
+
+        let locs = plugin.definition(&doc, at);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].path, "/app/translations/en.yaml");
+        assert_eq!(locs[0].range.start.line, 1);
+        assert!(plugin.hover(&doc, at).unwrap().markdown.contains("translation"));
+
+        let at = text::position(tpl, tpl.find("t \"demo.heading\"").unwrap() + "t \"".len());
+        let items = plugin.completion(&doc, at, None);
+        assert!(items.iter().any(|i| i.label == "demo.heading"), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn template_class_resolves_to_css_with_mock_host() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/app"));
+        host.add_file("/app/app/styles/app.css", "body { margin: 0; }\n.demo-group {\n  color: red;\n}\n");
+        let tpl = "<div class=\"demo-group contact-numbers\"></div>\n";
+        host.open_editor("/app/app/templates/demo/page.hbs", "handlebars", tpl, &[]);
+        let doc = host.provider_document().unwrap();
+        let mut plugin = EmberPlugin::default();
+        let at = text::position(tpl, tpl.find("demo-group").unwrap() + 2);
+        let locs = plugin.definition(&doc, at);
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].range.start.line, 1);
+        assert!(plugin.hover(&doc, at).unwrap().markdown.contains("CSS class"));
     }
 
     #[test]

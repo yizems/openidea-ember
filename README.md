@@ -15,7 +15,8 @@ ELS 补上了模板、组件、helper、model、route、transform 和 `ember-tem
 | 层 | 实现 | 作用 |
 | --- | --- | --- |
 | 声明式贡献 | `plugin.toml` + `languages/*.toml` | 新增 `.hbs` / `.gjs` / `.gts` 语言定义，并在 Ember 项目中挂载 ELS（stdio） |
-| Ember 静态导航 | WASM `definition` / `completion` / `hover` provider | 解析 `extend()` / 原生 class / `.hbs` 中的 `this` 引用，沿 mixin、注入服务与嵌套对象解析 |
+| Ember 静态导航 | WASM `definition` / `completion` / `hover` provider | 解析 `extend()` / 原生 class / `.hbs` 中的 `this` 引用、action、翻译 key 与 CSS class |
+| 项目索引 | `documentIndexers` | 发布 `definitions` / `references` 锚点，使 **Find Usages**、Code Vision 与「从定义点回调用处」对动态 `this` 调用生效 |
 
 两层与 `vtsls` 的结果由 IDE 合并，不会互相覆盖。
 
@@ -117,12 +118,19 @@ export default class Demo extends Component {
 模板（`.hbs`）中：
 
 ```hbs
-<div>{{this.title}}</div>          {{! → 对应 controller / route / component 中的 title }}
-<button {{on "click" this.save}}>Save</button>
-{{get this "api"}}                 {{! → 注入服务 api }}
+<div class="demo-group contact-numbers">{{this.title}}</div>
+<button {{action "handleClick"}}>Run</button>
+<h1 @title={{t "demo.heading"}}>Hello</h1>
+{{#if (eq settings.locale 'XX')}}Visible{{/if}}
+{{get this "api"}}
 ```
 
-输入 `this.`、`this.get('`、`this.api.`、`this.get('config.')` 或 `{{this.` 时会自动给出补全候选；悬停显示成员类型、来源或对应服务文件。
+- `{{this.title}}`、`{{get this "api"}}`、`{{action "handleClick"}}`、裸属性 `settings.locale` → 跳到对应 controller / route / component 或服务实现；
+- `{{t "demo.heading"}}` → 跳到 `translations/*.yaml/.yml/.json` 中的键，并补全翻译 key；
+- `class="demo-group contact-numbers"` → 跳到 `app/styles/`、`styles/` 下的 `.demo-group` / `.contact-numbers`，并补全 CSS class；
+- 在定义处按 ⌘B / ⌘+点击可查看所有调用处（由项目索引提供）。
+
+输入 `this.`、`this.get('`、`this.api.`、`this.get('config.')`、`{{this.`、`{{action "` 或 `{{t "` 时会自动给出补全候选；悬停显示成员类型、来源或对应文件。
 
 ## 支持的解析范围
 
@@ -139,6 +147,10 @@ export default class Demo extends Component {
 | addon 提供的服务（`app/services/<name>.js` 有 `export { default } from 'my-addon/services/<name>'`） | 跟随重导出跳到 `node_modules/<pkg>/addon/services/<name>.js` 等实现文件 |
 | 没有 `app/services` 重导出的 addon 服务 | 按根 `package.json` 依赖探测 `node_modules/<pkg>/{addon,app,src,services}/services/<name>.js`，跳到服务实现成员 |
 | `.hbs` 模板中的 `{{this.foo}}`、`{{get this "foo"}}`、`{{this.api.fetchUser()}}` | 自动定位模板对应的 controller / route / component JS/TS，再解析其成员；`{{this.` 后给出补全 |
+| `{{action "save"}}` / `{{#if (eq foo.bar 'x')}}` 等裸路径 | action 名跳到 `actions: { save() {} }`；裸路径 `foo.bar` 跳到对应属性或注入服务成员 |
+| `{{t "demo.heading"}}` | 跳到 `translations/` 或 `app/translations/` 下 YAML/JSON 的嵌套翻译键，优先英文 locale；支持补全 |
+| `class="demo-group contact-numbers"` 与 `class={{if cond "demo-group"}}` | 跳到 `app/styles/`、`styles/` 下 CSS/SCSS/LESS 的 `.demo-group` 定义；支持补全 |
+| 在定义处按 ⌘B / ⌘+点击 | 通过 `documentIndexers` 发布的定义/引用锚点列出所有调用处（Find Usages / Code Vision） |
 
 ### 模板到 JS/TS 的对应规则
 
@@ -169,7 +181,9 @@ ELS 只在项目根含以下任一标记时启动，避免影响普通 JS/HTML �
 - 不解析运行时动态生成的 mixin、字符串拼接的 key，也不做 Pods 与传统布局之间的类型转换。
 - `node_modules` 被 IDE 的项目文件索引默认排除，因此插件不扫描整个目录：addon mixin 按导入路径推导候选文件，addon 服务先查 `app/services/*` 及其 re-export，再按根 `package.json` 依赖做有上限（最多 200 个包 / 320 次探测）的候选路径探测并缓存；链接到 `node_modules` 之外的包或非常规目录布局不在覆盖范围内。
 - 为避免抢占通用 LSP 的 hover/格式化，ELS 的 `features` 未包含 `formatting`、`rename`、`implementation`、`inlay-hint`。
-- 超大文件仍可能触发 provider 的超时降级。
+- 编辑器 provider 有约 50 ms 应答预算，addon 探测在达到次数上限或耗时约 20 ms 时会提前退出，且不缓存未完成结果。
+- 文档索引只处理 `app/`、`addon/`、`tests/`、`translations/`、`app/styles/`、`styles/` 以及 `node_modules` 中的 addon 服务文件；超过 256 KiB 或符号密度过高的文件（如压缩产物）会被跳过，以避免超出宿主 CPU 预算。
+- 翻译文件支持 YAML/JSON；以 `.js` 定义的翻译字典暂不解析。
 
 ## 项目结构
 
