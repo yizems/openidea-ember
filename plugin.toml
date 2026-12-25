@@ -1,19 +1,21 @@
 id = "local.openidea-ember"
 name = "Ember.js"
-version = "0.1.4"
-description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), plus Ember-aware Go to Definition, completion and hover for `this`, `this.get(...)`, dotted paths into injected services, mixins and addon services in node_modules, actions and services inside `extend({...})`."
+version = "0.2.0"
+description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), plus Ember-aware Go to Definition, completion and hover for `this` in classic extend() and native classes, injected services, mixins, templates, nested paths and addon services in node_modules."
 authors = ["OpenIDEA user"]
-change-notes = "0.1.4 — resolve dotted paths such as this.get('translations.locale') into injected services and follow app/services re-exports when reading service members."
+change-notes = "0.2.0 — automatic cache invalidation on file changes, provider budget guard, native class @service support, template this navigation and nested object literal paths."
 license = "MIT"
 categories = ["languages", "frameworks"]
 engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
+activation = ["on-event:files-changed"]
 
 [capabilities]
-optional = ["project.read"]
+optional = ["project.read", "events"]
 
 [capabilities.reasons]
 "project.read" = "Reads app/mixins and app/services files to follow mixins and service injections. Ember `this` navigation within the open file works without it."
+"events" = "Invalidates cached project files and service lookups when project files change."
 
 # .hbs / .handlebars and .gjs / .gts have no built-in language id in OpenIDEA.
 [[contributes.languages]]
@@ -51,7 +53,7 @@ install-hint = "npm i -g @ember-tooling/ember-language-server"
 # Resolves Ember dynamic `this` in classic extend()/Mixin.create() objects.
 [[contributes.providers]]
 kinds = ["definition", "completion", "hover"]
-languages = ["javascript", "typescript", "glimmer"]
+languages = ["javascript", "typescript", "glimmer", "handlebars"]
 
 [[contributes.commands]]
 id = "clear-cache"
