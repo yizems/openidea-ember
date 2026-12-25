@@ -24,12 +24,19 @@ use ember::{
 type DocCache = HashMap<String, (u64, Rc<DocumentModel>)>;
 type FileCache = HashMap<String, Option<String>>;
 type ServiceCache = Option<(String, Vec<String>)>;
+type AddonDepsCache = Option<(String, Vec<String>, String)>;
+type AddonServiceCache = Option<(String, HashMap<String, Option<String>>)>;
+
+/// Cap probes for a single missing service so the ~50 ms provider budget is respected.
+const MAX_ADDON_PROBES: usize = 320;
 
 #[derive(Default)]
 struct EmberPlugin {
     docs: RefCell<DocCache>,
     files: RefCell<FileCache>,
     services: RefCell<ServiceCache>,
+    deps: RefCell<AddonDepsCache>,
+    addon_services: RefCell<AddonServiceCache>,
 }
 
 impl EmberPlugin {
@@ -123,6 +130,83 @@ impl HostProject<'_> {
         }
         None
     }
+
+    /// Dependency names from root `package.json`, prioritised by shared prefix with
+    /// the app / requested service name so addon services are found with few probes.
+    fn addon_deps(&self) -> (Vec<String>, String) {
+        let root = self.root.clone();
+        if let Some((cached_root, deps, app_name)) = self.plugin.deps.borrow().as_ref()
+            && cached_root == &root
+        {
+            return (deps.clone(), app_name.clone());
+        }
+        let mut deps = Vec::new();
+        let mut app_name = String::new();
+        let pkg_path = format!("{}/package.json", root.trim_end_matches('/'));
+        if let Some(text) = self.read_file(&pkg_path)
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            app_name = json.get("name").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            for section in ["dependencies", "devDependencies"] {
+                if let Some(map) = json.get(section).and_then(|v| v.as_object()) {
+                    for name in map.keys() {
+                        if !deps.contains(name) {
+                            deps.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        *self.plugin.deps.borrow_mut() = Some((root, deps.clone(), app_name.clone()));
+        (deps, app_name)
+    }
+
+    /// Finds an addon's service file in `node_modules` without scanning the whole directory.
+    fn addon_service(&self, name: &str) -> Option<String> {
+        let root = self.root.clone();
+        let key = name.to_owned();
+        if let Some((cached_root, map)) = self.plugin.addon_services.borrow().as_ref()
+            && cached_root == &root
+            && let Some(result) = map.get(&key)
+        {
+            return result.clone();
+        }
+        let (mut deps, app_name) = self.addon_deps();
+        let dash = ember::dashify(name);
+        let common = |pkg: &str| {
+            let app = pkg.chars().zip(app_name.chars()).take_while(|(x, y)| x == y).count();
+            let svc = pkg.chars().zip(dash.chars()).take_while(|(x, y)| x == y).count();
+            app.max(svc)
+        };
+        deps.sort_by(|a, b| common(b).cmp(&common(a)).then_with(|| a.cmp(b)));
+        let base = root.trim_end_matches('/');
+        let mut probes = 0usize;
+        let mut found = None;
+        'probe: for pkg in deps.iter().take(200) {
+            for dir in ["addon/services", "app/services", "src/services", "services"] {
+                for ext in ["js", "ts"] {
+                    if probes >= MAX_ADDON_PROBES {
+                        break 'probe;
+                    }
+                    probes += 1;
+                    let candidate = format!("{base}/node_modules/{pkg}/{dir}/{dash}.{ext}");
+                    if self.read_file(&candidate).is_some() {
+                        found = Some(candidate);
+                        break 'probe;
+                    }
+                }
+            }
+        }
+        {
+            let mut cache = self.plugin.addon_services.borrow_mut();
+            let entry = cache.get_or_insert_with(|| (root.clone(), HashMap::new()));
+            if entry.0 != root {
+                *entry = (root.clone(), HashMap::new());
+            }
+            entry.1.insert(key, found.clone());
+        }
+        found
+    }
 }
 
 impl ProjectAccess for HostProject<'_> {
@@ -157,7 +241,7 @@ impl ProjectAccess for HostProject<'_> {
                 }
             }
         }
-        paths.iter().find_map(|p| {
+        let from_app = paths.iter().find_map(|p| {
             let file_name = p.rsplit('/').next()?;
             let stem = file_name.split('.').next()?;
             let dir = p.rsplit_once('/').map(|(d, _)| d.rsplit('/').next()).flatten();
@@ -167,7 +251,8 @@ impl ProjectAccess for HostProject<'_> {
                 return Some(self.follow_reexport(&path).unwrap_or(path));
             }
             None
-        })
+        });
+        from_app.or_else(|| self.addon_service(&target))
     }
 }
 
@@ -178,6 +263,8 @@ impl Plugin for EmberPlugin {
                 self.docs.borrow_mut().clear();
                 self.files.borrow_mut().clear();
                 self.services.borrow_mut().take();
+                self.deps.borrow_mut().take();
+                self.addon_services.borrow_mut().take();
                 Ok(Some("Ember index cache cleared".into()))
             }
             _ => Err(Error::NotFound(id.into())),
@@ -357,6 +444,30 @@ export default Component.extend({
         let locs = plugin.definition(&doc, at);
         assert_eq!(locs.len(), 1, "addon service member should resolve");
         assert_eq!(locs[0].path, "/app/node_modules/my-addon/addon/services/api.js");
+        assert_eq!(locs[0].range.start.line, 2);
+    }
+
+    #[test]
+    fn addon_service_without_reexport_resolves_from_package_json_deps() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/app"));
+        host.add_file(
+            "/app/package.json",
+            "{\"name\":\"my-app\",\"dependencies\":{\"other-addon\":\"1.0.0\",\"demo-addon\":\"1.0.0\"}}",
+        );
+        host.add_file(
+            "/app/node_modules/demo-addon/addon/services/loading-indicator.js",
+            "import Service from '@ember/service';\nexport default Service.extend({\n  hide() {}\n});\n",
+        );
+        let src = "import Service, { inject as service } from '@ember/service';\nexport default Service.extend({\n  loadingIndicator: service(),\n  showView: observer('isReady', function () {\n    this.loadingIndicator.hide();\n  })\n});\n";
+        host.open_editor("/app/app/services/demo-service.js", "javascript", src, &[]);
+        let doc = host.provider_document().unwrap();
+        let mut plugin = EmberPlugin::default();
+        let needle = "this.loadingIndicator.hide()";
+        let at = text::position(src, src.find(needle).unwrap() + "this.loadingIndicator.".len() + 2);
+        let locs = plugin.definition(&doc, at);
+        assert_eq!(locs.len(), 1, "addon service member should resolve");
+        assert_eq!(locs[0].path, "/app/node_modules/demo-addon/addon/services/loading-indicator.js");
         assert_eq!(locs[0].range.start.line, 2);
     }
 

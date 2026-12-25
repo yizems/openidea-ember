@@ -104,6 +104,7 @@ export default Component.extend(SharedMixin, {
 | `this.foo.member` / `this.get('foo').member` / `get(this, 'foo').member` | 注入服务文件中的 `member`（含 mixin 中的成员），并在 `this.foo.` 后补全服务成员 |
 | `Component.extend(MyMixin, { … })` 中的 `this.x` | 同文件 `const MyMixin = Mixin.create({…})` 或 `import MyMixin from '.../mixins/...'` 中的 `x`（含 `node_modules` 中的 addon mixin：`my-addon/mixins/foo`、`@scope/addon/mixins/foo`） |
 | 由 addon 提供、在 `app/services/<name>.js` 中 `export { default } from 'my-addon/services/<name>'` 的服务 | 跟随重导出跳到 `node_modules/<pkg>/addon/services/<name>.js` 等实际实现文件 |
+| 没有 `app/services` 重导出的 addon 服务（如 `loadingIndicator: service()` → `this.loadingIndicator.hide()`） | 按根 `package.json` 依赖探测 `node_modules/<pkg>/{addon,app,src,services}/services/<name>.js`，跳到服务实现成员 |
 
 ### ELS 启用条件
 
@@ -119,7 +120,7 @@ ELS 只在项目根含以下标记时启动，避免影响普通 JS/HTML 项目�
 
 - 面向经典 `extend()` / `Mixin.create()` 对象；原生 class + `@service` 装饰器的 `this.x` 依赖 TypeScript 类型声明，不走本插件的 `extend` 解析。
 - 不解析运行时动态生成的 mixin、字符串拼接的 key，也不做 Pods 布局与传统布局之间的类型转换。
-- `node_modules` 被 IDE 的项目文件索引默认排除，因此插件不扫描 `node_modules` 全目录：addon mixin 按导入路径推导候选文件，addon 服务通过 `app/services/*` 的 re-export 跟随；若服务没有 `app/services` 重导出文件，需依赖 ELS 的服务跳转或手动打开实现文件。
+- `node_modules` 被 IDE 的项目文件索引默认排除，因此插件不扫描 `node_modules` 全目录：addon mixin 按导入路径推导候选文件，addon 服务先查 `app/services/*` 及其 re-export，再按根 `package.json` 依赖做有上限（最多 200 个包 / 320 次探测）的候选路径探测并缓存；以链接方式安装在 `node_modules` 外部的包或非常规目录布局不在覆盖范围内。
 - 为避免抢占通用 LSP 的 hover/格式化，ELS 的 `features` 未包含 `formatting`、`rename`、`implementation`、`inlay-hint`。
 - 编辑器 provider 有约 50 ms 应答预算，插件对当前文档解析结果、跨文件内容和 service 文件列表做了内存缓存；大文件可能触发超时降级。
 
