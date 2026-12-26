@@ -1,3 +1,5 @@
+[简体中文](README.md) | [English](README.en.md)
+
 # Ember.js for OpenIDEA
 
 让 OpenIDEA 真正理解 Ember 的 `this`：在经典 `extend({...})`、原生 class 和 `.hbs` 模板里，`this` / `this.get('...')` / `this.服务.方法` 都能通过 **⌘B** 或 **⌘+鼠标左键** 跳转，并支持补全与悬停；在 Route / Controller / Template / Component 之间也可一键跳转到对应文件。同时集成 [Ember Language Server (ELS)](https://github.com/ember-tooling/ember-language-server)。
@@ -25,7 +27,7 @@ ELS 补上了模板、组件、helper、model、route、transform 和 `ember-tem
 
 ### 方式一：安装 Release 包（推荐）
 
-从 [Releases](https://github.com/yizems/openidea-emberjs/releases) 下载最新的 `openidea-emberjs-<version>.oiplugin`，在 OpenIDEA 打开 **设置 › 插件 → 从磁盘安装插件…**，然后按提示授权。
+从 [Releases](https://github.com/yizems/openidea-emberjs/releases) 下载最新的 `yizems.openidea-emberjs-<version>.oiplugin`，在 OpenIDEA 打开 **设置 › 插件 → 从磁盘安装插件…**，然后按提示授权。
 
 ### 方式二：源码构建并链接
 
@@ -211,7 +213,8 @@ openidea-emberjs/
 │   └── ember.rs                # 纯函数实现：词法分析、作用域建模、this 与模板解析（含单元测试）
 ├── dist/plugin.wasm            # openidea-plugin build 产物
 ├── Cargo.toml
-└── README.md
+├── README.md
+└── README.en.md
 ```
 
 ## 开发
