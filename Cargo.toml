@@ -1,5 +1,5 @@
 [package]
-name = "openidea-plugin-ember"
+name = "openidea-plugin-emberjs"
 version = "0.3.0"
 edition = "2024"
 publish = false

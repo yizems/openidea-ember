@@ -104,7 +104,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "openidea-plugin-ember"
+name = "openidea-plugin-emberjs"
 version = "0.3.0"
 dependencies = [
  "openidea-plugin",
