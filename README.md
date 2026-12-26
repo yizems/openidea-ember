@@ -201,6 +201,8 @@ export default class Demo extends Component {
 ```text
 openidea-emberjs/
 ├── plugin.toml                 # 清单：能力、语言、语言服务器、providers、菜单、命令
+├── icons/
+│   └── ember.svg               # 插件市场与设置页图标
 ├── languages/
 │   ├── handlebars.toml         # .hbs / .handlebars 语言定义 + ELS
 │   └── glimmer.toml            # .gjs / .gts 语言定义 + ELS

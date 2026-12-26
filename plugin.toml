@@ -6,6 +6,7 @@ authors = ["OpenIDEA user"]
 change-notes = "0.4.0 — new plugin identity (yizems.openidea-emberjs) and marketplace display name EmberJS; includes related file navigation, Ember-only activation, and cached parsing."
 license = "MIT"
 categories = ["languages", "frameworks"]
+icon = "icons/ember.svg"
 engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 activation = ["on-event:files-changed"]
