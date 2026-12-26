@@ -1,5 +1,5 @@
 id = "yizems.openidea-emberjs"
-name = "openidea-emberjs"
+name = "EmberJS"
 version = "0.3.0"
 description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), Ember-aware Go to Definition, completion, hover and usage indexing for `this`, plus one-click navigation between related route, controller, template and component files."
 authors = ["OpenIDEA user"]

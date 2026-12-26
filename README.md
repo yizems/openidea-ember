@@ -1,4 +1,4 @@
-# openidea-emberjs
+# Ember.js for OpenIDEA
 
 让 OpenIDEA 真正理解 Ember 的 `this`：在经典 `extend({...})`、原生 class 和 `.hbs` 模板里，`this` / `this.get('...')` / `this.服务.方法` 都能通过 **⌘B** 或 **⌘+鼠标左键** 跳转，并支持补全与悬停；在 Route / Controller / Template / Component 之间也可一键跳转到对应文件。同时集成 [Ember Language Server (ELS)](https://github.com/ember-tooling/ember-language-server)。
 
