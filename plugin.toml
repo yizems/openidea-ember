@@ -1,9 +1,9 @@
 id = "yizems.openidea-emberjs"
 name = "EmberJS"
-version = "0.3.0"
+version = "0.4.0"
 description = "Ember.js support for OpenIDEA: Ember Language Server integration (.hbs/.gjs/.gts/.js/.ts), Ember-aware Go to Definition, completion, hover and usage indexing for `this`, plus one-click navigation between related route, controller, template and component files."
 authors = ["OpenIDEA user"]
-change-notes = "0.3.0 — related file navigation (CodeLens, editor context menu, command), Ember-only activation, and cached parsing/incremental invalidation for lower latency."
+change-notes = "0.4.0 — new plugin identity (yizems.openidea-emberjs) and marketplace display name EmberJS; includes related file navigation, Ember-only activation, and cached parsing."
 license = "MIT"
 categories = ["languages", "frameworks"]
 engines.openidea = "^1.24"
